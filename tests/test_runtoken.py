@@ -10,7 +10,7 @@ import checkin_october
 from utils.config import AppConfig, _account_env_names, load_accounts_config
 
 
-def test_runtoken_configuration_and_account_slot(monkeypatch):
+def test_runtoken_configuration_and_account_slots(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)
 	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
 	monkeypatch.delenv('CHECKIN_DISABLED_PROVIDERS', raising=False)
@@ -31,11 +31,21 @@ def test_runtoken_configuration_and_account_slot(monkeypatch):
 			[{'name': 'RunToken-1117', 'provider': 'runtoken', 'api_user': '4874', 'access_token': 'dummy-pat'}]
 		),
 	)
+	monkeypatch.setenv(
+		'EXTRA_ACCOUNTS_151',
+		json.dumps(
+			[{'name': 'RunToken-1118', 'provider': 'runtoken', 'api_user': '4898', 'access_token': 'test-token'}]
+		),
+	)
 	accounts = load_accounts_config()
-	assert [account.name for account in accounts] == ['Existing', 'RunToken-1117']
-	assert (accounts[-1].provider, accounts[-1].api_user) == ('runtoken', '4874')
+	assert [account.name for account in accounts] == ['Existing', 'RunToken-1117', 'RunToken-1118']
+	assert [(account.provider, account.api_user) for account in accounts[1:]] == [
+		('runtoken', '4874'),
+		('runtoken', '4898'),
+	]
 	workflow = Path('.github/workflows/checkin.yml').read_text().split('\n  gorouter-status:', 1)[0]
 	assert workflow.count('EXTRA_ACCOUNTS_150: ${{ secrets.EXTRA_ACCOUNTS_150 }}') == 1
+	assert workflow.count('EXTRA_ACCOUNTS_151: ${{ secrets.EXTRA_ACCOUNTS_151 }}') == 1
 
 
 @pytest.mark.parametrize('checked', [False, True])
