@@ -37,15 +37,21 @@ def test_runtoken_configuration_and_account_slots(monkeypatch):
 			[{'name': 'RunToken-1118', 'provider': 'runtoken', 'api_user': '4898', 'access_token': 'test-token'}]
 		),
 	)
+	monkeypatch.setenv(
+		'EXTRA_ACCOUNTS_152',
+		json.dumps([{'name': 'RunToken-1119', 'provider': 'runtoken', 'api_user': '4961', 'access_token': 'unused'}]),
+	)
 	accounts = load_accounts_config()
-	assert [account.name for account in accounts] == ['Existing', 'RunToken-1117', 'RunToken-1118']
+	assert [account.name for account in accounts] == ['Existing', 'RunToken-1117', 'RunToken-1118', 'RunToken-1119']
 	assert [(account.provider, account.api_user) for account in accounts[1:]] == [
 		('runtoken', '4874'),
 		('runtoken', '4898'),
+		('runtoken', '4961'),
 	]
 	workflow = Path('.github/workflows/checkin.yml').read_text().split('\n  gorouter-status:', 1)[0]
 	assert workflow.count('EXTRA_ACCOUNTS_150: ${{ secrets.EXTRA_ACCOUNTS_150 }}') == 1
 	assert workflow.count('EXTRA_ACCOUNTS_151: ${{ secrets.EXTRA_ACCOUNTS_151 }}') == 1
+	assert workflow.count('EXTRA_ACCOUNTS_152: ${{ secrets.EXTRA_ACCOUNTS_152 }}') == 1
 
 
 @pytest.mark.parametrize('checked', [False, True])
