@@ -45,6 +45,22 @@ def test_runtoken_configuration_and_account_slots(monkeypatch):
 		'EXTRA_ACCOUNTS_153',
 		json.dumps([{'name': 'RunToken-1120', 'provider': 'runtoken', 'api_user': '5043', 'access_token': 'unused'}]),
 	)
+	monkeypatch.setenv(
+		'EXTRA_ACCOUNTS_154',
+		json.dumps([{'name': 'RunToken-1121', 'provider': 'runtoken', 'api_user': '5105', 'access_token': 'unused'}]),
+	)
+	monkeypatch.setenv(
+		'EXTRA_ACCOUNTS_155',
+		json.dumps([{'name': 'RunToken-1122', 'provider': 'runtoken', 'api_user': '5158', 'access_token': 'unused'}]),
+	)
+	monkeypatch.setenv(
+		'EXTRA_ACCOUNTS_156',
+		json.dumps([{'name': 'RunToken-1123', 'provider': 'runtoken', 'api_user': '5176', 'access_token': 'unused'}]),
+	)
+	monkeypatch.setenv(
+		'EXTRA_ACCOUNTS_157',
+		json.dumps([{'name': 'RunToken-1125', 'provider': 'runtoken', 'api_user': '5215', 'access_token': 'unused'}]),
+	)
 	accounts = load_accounts_config()
 	assert [account.name for account in accounts] == [
 		'Existing',
@@ -52,18 +68,30 @@ def test_runtoken_configuration_and_account_slots(monkeypatch):
 		'RunToken-1118',
 		'RunToken-1119',
 		'RunToken-1120',
+		'RunToken-1121',
+		'RunToken-1122',
+		'RunToken-1123',
+		'RunToken-1125',
 	]
 	assert [(account.provider, account.api_user) for account in accounts[1:]] == [
 		('runtoken', '4874'),
 		('runtoken', '4898'),
 		('runtoken', '4961'),
 		('runtoken', '5043'),
+		('runtoken', '5105'),
+		('runtoken', '5158'),
+		('runtoken', '5176'),
+		('runtoken', '5215'),
 	]
 	workflow = Path('.github/workflows/checkin.yml').read_text().split('\n  gorouter-status:', 1)[0]
 	assert workflow.count('EXTRA_ACCOUNTS_150: ${{ secrets.EXTRA_ACCOUNTS_150 }}') == 1
 	assert workflow.count('EXTRA_ACCOUNTS_151: ${{ secrets.EXTRA_ACCOUNTS_151 }}') == 1
 	assert workflow.count('EXTRA_ACCOUNTS_152: ${{ secrets.EXTRA_ACCOUNTS_152 }}') == 1
 	assert workflow.count('EXTRA_ACCOUNTS_153: ${{ secrets.EXTRA_ACCOUNTS_153 }}') == 1
+	assert workflow.count('EXTRA_ACCOUNTS_154: ${{ secrets.EXTRA_ACCOUNTS_154 }}') == 1
+	assert workflow.count('EXTRA_ACCOUNTS_155: ${{ secrets.EXTRA_ACCOUNTS_155 }}') == 1
+	assert workflow.count('EXTRA_ACCOUNTS_156: ${{ secrets.EXTRA_ACCOUNTS_156 }}') == 1
+	assert workflow.count('EXTRA_ACCOUNTS_157: ${{ secrets.EXTRA_ACCOUNTS_157 }}') == 1
 
 
 @pytest.mark.parametrize('checked', [False, True])

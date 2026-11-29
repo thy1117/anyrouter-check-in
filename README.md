@@ -369,7 +369,20 @@ SuperQiyu（`https://www.superqiyu.org/profile`）使用 NewAPI 的个人访问�
 
 ### RunToken
 
-RunToken（`https://www.runtoken.ai/profile`）的 `RunToken-1117`（用户 ID `4874`）、`RunToken-1118`（用户 ID `4898`）、`RunToken-1119`（用户 ID `4961`）和 `RunToken-1120`（用户 ID `5043`）使用个人访问令牌，分别保存在仓库级 Secret `EXTRA_ACCOUNTS_150`、`EXTRA_ACCOUNTS_151`、`EXTRA_ACCOUNTS_152` 和 `EXTRA_ACCOUNTS_153`，随常规签到任务运行。内置 `runtoken` Provider 复用 Turnstile 流程：先查今日状态，已签到则跳过；未签到时完成验证并提交一次，再读取服务端状态确认，不重复提交未确认的领奖请求。令牌不写入仓库。
+RunToken（`https://www.runtoken.ai/profile`）使用个人访问令牌，以下账号分别保存在独立的仓库级 Secret 中，随常规签到任务运行：
+
+| 账号 | 用户 ID | Secret |
+| --- | --- | --- |
+| RunToken-1117 | 4874 | `EXTRA_ACCOUNTS_150` |
+| RunToken-1118 | 4898 | `EXTRA_ACCOUNTS_151` |
+| RunToken-1119 | 4961 | `EXTRA_ACCOUNTS_152` |
+| RunToken-1120 | 5043 | `EXTRA_ACCOUNTS_153` |
+| RunToken-1121 | 5105 | `EXTRA_ACCOUNTS_154` |
+| RunToken-1122 | 5158 | `EXTRA_ACCOUNTS_155` |
+| RunToken-1123 | 5176 | `EXTRA_ACCOUNTS_156` |
+| RunToken-1125 | 5215 | `EXTRA_ACCOUNTS_157` |
+
+内置 `runtoken` Provider 复用 Turnstile 流程：先查今日状态，已签到则跳过；未签到时完成验证并提交一次，再读取服务端状态确认，不重复提交未确认的领奖请求。令牌不写入仓库。
 
 ### Zero.cat
 
