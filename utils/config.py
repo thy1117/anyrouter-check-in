@@ -220,6 +220,18 @@ class AppConfig:
 				api_user_key='',
 				use_proxy=False,
 			),
+			'chatflowsai': ProviderConfig(
+				name='chatflowsai',
+				domain='https://ai.chatflowsai.com',
+				api_style='sub2api',
+				login_path='/custom/daily-checkin',
+				sign_in_path='/api/checkin',
+				check_in_status_path='/api/checkin/status',
+				user_info_path='/api/v1/auth/me',
+				auth_refresh_path='/api/v1/auth/refresh',
+				api_user_key='',
+				use_proxy=False,
+			),
 			'sidrune': ProviderConfig(
 				name='sidrune',
 				domain='https://sidrune.ai',

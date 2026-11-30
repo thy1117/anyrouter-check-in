@@ -1525,6 +1525,22 @@ def _require_mtnapi_json(response: httpx.Response) -> None:
 		raise TokenStateError('MTN API returned an invalid API response; stopped')
 
 
+def _chatflowsai_checkin_status(response) -> dict:
+	try:
+		data = _rotation_response_data(response, 'ChatflowsAI check-in status')
+	except ValueError as exc:
+		raise TokenStateError(str(exc)) from exc
+	if (
+		type(data.get('can_checkin')) is not bool
+		or not isinstance(data.get('period_key'), str)
+		or not data['period_key'].strip()
+		or not data['can_checkin']
+		and (not isinstance(data.get('checked_in_at'), str) or not data['checked_in_at'].strip())
+	):
+		raise TokenStateError('ChatflowsAI check-in status invalid; no further submission attempted')
+	return data
+
+
 def run_bearer_check_in(
 	account: AccountConfig,
 	account_name: str,
@@ -1549,7 +1565,8 @@ def run_bearer_check_in(
 			return False, None, attach_check_in_error(None, 'MTN HTTP-only mode requires the official API and tokens')
 		client_kwargs.update(follow_redirects=False, event_hooks={'response': [_require_mtnapi_json]})
 	else:
-		client_kwargs['auth'] = SafeLineAuth()
+		if provider_config.name != 'chatflowsai':
+			client_kwargs['auth'] = SafeLineAuth()
 		proxy_url = get_proxy_server(use_proxy=provider_config.use_proxy)
 		if proxy_url:
 			client_kwargs['proxy'] = proxy_url
@@ -1658,6 +1675,8 @@ def run_bearer_check_in(
 			except ValueError:
 				pass
 			status_payload = unwrap_api_data(status_document)
+			if provider_config.name == 'chatflowsai':
+				status_payload = _chatflowsai_checkin_status(status_response)
 			if provider_config.name == 'mtnapi' and (
 				status_response.status_code != 200
 				or not isinstance(status_document, dict)
@@ -1684,14 +1703,18 @@ def run_bearer_check_in(
 				print(f'[TEST] {account_name}: Exchange only; no check-in submitted')
 				success = True
 			elif status_response.status_code == 200 and (
-				is_checked_in_status(status_payload)
+				provider_config.name != 'chatflowsai'
+				and is_checked_in_status(status_payload)
 				or provider_config.name == 'mtnapi'
 				and status_payload['claimed'] is True
+				or provider_config.name == 'chatflowsai'
+				and status_payload['can_checkin'] is False
 			):
 				print(f'[SUCCESS] {account_name}: Already checked in today')
 				success = True
 			elif (
-				status_response.status_code == 200
+				provider_config.name != 'chatflowsai'
+				and status_response.status_code == 200
 				and isinstance(status_payload, dict)
 				and status_payload.get('eligible') is False
 			):
@@ -1706,6 +1729,17 @@ def run_bearer_check_in(
 				check_in_error = f'Daily check-in is currently not eligible{": " + detail if detail else ""}'
 				print(f'[FAILED] {account_name}: {check_in_error}')
 				success = False
+			elif provider_config.name == 'chatflowsai':
+				print(f'[NETWORK] {account_name}: Executing ChatflowsAI check-in once')
+				try:
+					client.post(check_in_url, headers=headers, timeout=30)
+				except httpx.HTTPError:
+					print(f'[WARN] {account_name}: Submission outcome unknown; checking status without resubmitting')
+				confirmed = _chatflowsai_checkin_status(client.get(status_url, headers=headers, timeout=30))
+				if confirmed['can_checkin'] or confirmed['period_key'] != status_payload['period_key']:
+					raise TokenStateError('ChatflowsAI check-in not confirmed in the same period; no retry')
+				print(f'[SUCCESS] {account_name}: ChatflowsAI check-in confirmed by server')
+				success = True
 			else:
 				print(f'[NETWORK] {account_name}: Executing Bearer daily check-in')
 				if provider_config.name == 'livelove':

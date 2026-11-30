@@ -287,6 +287,12 @@ LiveLove 已内置，`LiveLove-112581647` 使用仓库级 Secret `EXTRA_ACCOUNTS
 
 令牌刷新复用现有 `XIAOBAI_TOKEN_STATE_KEY` 和 `main` 加密存储；未配置持久化存储时拒绝轮换 refresh token。
 
+### ChatflowsAI 签到
+
+ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立接口，账号 `ChatflowsAI` 保存在仓库级 Secret `EXTRA_ACCOUNTS_158`，随普通签到任务运行。配置 `provider: "chatflowsai"`、`access_token` 和 `refresh_token`，凭据不写入代码；令牌刷新复用现有加密存储。
+
+先读取 `/api/checkin/status` 的 `can_checkin`、`period_key` 和 `checked_in_at`；本轮已签到时不提交。可领取时向 `/api/checkin` POST 一次，再查询确认同一轮次已签到。提交超时或返回冲突也只读回查，不重复领奖；状态异常或跨轮次时不误报成功。页面按北京时间每天 12:00 重置。
+
 ### GuysCode 签到
 
 2026-11-17 已移除被封的 7 个 GuysCode 账号及其专用 Secret、工作流映射和加密运行令牌记录。Lunora 全部账号继续保留，包含 `Lunora-wechat1`。
