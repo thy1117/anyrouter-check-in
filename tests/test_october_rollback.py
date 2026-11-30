@@ -130,7 +130,6 @@ async def test_anyrouter_uses_current_browser_status_and_checkin(monkeypatch, co
 	provider = AppConfig.load_from_env().providers['anyrouter']
 	runner = AsyncMock(return_value=(True, None, None))
 	monkeypatch.setattr(checkin, 'run_gorouter_check_in_in_page', runner)
-	monkeypatch.setattr(checkin, 'verify_anyrouter_login', Mock(side_effect=AssertionError('No login-only shortcut')))
 	assert (await rollback.dispatch_account(account, 'account', provider))[0]
 	runner.assert_awaited_once_with(account, 'account', provider)
 

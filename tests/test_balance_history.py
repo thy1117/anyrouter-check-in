@@ -8,6 +8,16 @@ from utils.balance_history import BalanceHistory, BalanceHistoryError
 from utils.config import AccountConfig, ProviderConfig
 
 
+def test_balance_key_survives_account_reordering_and_does_not_mix_users(tmp_path):
+	account = AccountConfig(cookies=None, api_user='7')
+	provider = ProviderConfig('anyrouter', 'https://example.test')
+	first = BalanceHistory(account, provider, directory=tmp_path).key
+	account.name = 'renamed'
+	assert BalanceHistory(account, provider, directory=tmp_path).key == first
+	account.api_user = '8'
+	assert BalanceHistory(account, provider, directory=tmp_path).key != first
+
+
 @pytest.mark.parametrize('outcome', ['success', 'timeout_committed', 'conflict', 'not_saved'])
 def test_remote_observation_uses_main_and_confirms_write(tmp_path, outcome):
 	stored = None
