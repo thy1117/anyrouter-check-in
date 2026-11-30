@@ -47,6 +47,7 @@ def test_full_runner_blocks_captcha_before_ocr_import_and_keeps_original_success
 		AccountConfig(cookies={'session': 'fake-session'}, provider=name, name=name, api_user=str(index + 1))
 		for index, name in enumerate(providers)
 	]
+	accounts[-1].access_token = 'test-access'
 	monkeypatch.setattr(checkin.AppConfig, 'load_from_env', lambda: AppConfig(providers=providers))
 	monkeypatch.setattr(checkin, 'load_accounts_config', lambda: accounts)
 	requests = []
@@ -89,23 +90,24 @@ def test_full_runner_blocks_captcha_before_ocr_import_and_keeps_original_success
 
 	assert result.value.code == 1
 	assert [name for name, _ in outcomes] == list(providers)
-	assert [outcome[0] for _, outcome in outcomes] == [True, False, True]
+	assert [outcome[0] for _, outcome in outcomes] == [True, False, False]
 	blocked = outcomes[1][1][2]
 	assert blocked['check_in_phase'] == 'not_submitted'
 	assert blocked['check_in_submitted'] is False
 	assert blocked['challenge_blocked'] is True
 	assert blocked['quota'] == 1.0
+	assert outcomes[2][1][2]['check_in_phase'] == 'not_submitted'
+	assert outcomes[2][1][2]['challenge_blocked'] is True
 	assert not ocr_imports
 	assert requests == [
 		('plain.invalid', 'GET', '/api/user/self'),
 		('plain.invalid', 'POST', '/api/user/sign_in'),
 		('plain.invalid', 'GET', '/api/user/self'),
 		('captcha-provider.invalid', 'GET', '/api/user/self'),
-		('anyrouter.invalid', 'GET', '/api/user/self'),
 	]
 	offline_run.assert_called_once()
 	message = offline_run.call_args.args[1]
-	assert '签到结果：2/3 成功' in message
+	assert '签到结果：1/3 成功' in message
 	assert 'captcha-provider' in message and 'not_submitted' in message
 	assert '签到 +$' not in message
 	assert 'fake-session' not in message

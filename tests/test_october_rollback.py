@@ -54,7 +54,7 @@ def test_historical_engine_is_an_unchanged_snapshot():
 	assert 'uv run checkin_october.py' in (ROOT / '.github/workflows/checkin.yml').read_text(encoding='utf-8')
 
 
-@pytest.mark.parametrize('provider', ['anyrouter', 'guyscode', 'yuecheng', '42w'])
+@pytest.mark.parametrize('provider', ['guyscode', 'yuecheng', '42w'])
 async def test_original_sites_use_the_october_dispatch(monkeypatch, configured, provider):
 	config = AppConfig.load_from_env().providers[provider]
 	old = AsyncMock(return_value=(True, None, None))
@@ -70,6 +70,7 @@ async def test_original_sites_use_the_october_dispatch(monkeypatch, configured, 
 @pytest.mark.parametrize(
 	'provider',
 	[
+		'anyrouter',
 		'91token',
 		'lunora',
 		'sidrune',
@@ -122,18 +123,16 @@ async def test_production_xiaobai_dispatch_runs_its_current_adapter_outside_the_
 	generic.assert_not_awaited()
 
 
-async def test_anyrouter_restores_browser_preparation_and_checkin(monkeypatch, configured):
-	account = AccountConfig(cookies={'session': 'private'}, provider='anyrouter', name='account', api_user='7')
+async def test_anyrouter_uses_current_browser_status_and_checkin(monkeypatch, configured):
+	account = AccountConfig(
+		cookies=None, provider='anyrouter', name='account', api_user='7', access_token='test-access'
+	)
 	provider = AppConfig.load_from_env().providers['anyrouter']
-	prepare = AsyncMock(return_value={'session': 'private', 'acw_tc': 'verified'})
-	request = Mock(return_value=(True, None, None))
-	monkeypatch.setattr(configured, 'prepare_cookies', prepare)
-	monkeypatch.setattr(configured, 'run_check_in_requests', request)
+	runner = AsyncMock(return_value=(True, None, None))
+	monkeypatch.setattr(checkin, 'run_gorouter_check_in_in_page', runner)
 	monkeypatch.setattr(checkin, 'verify_anyrouter_login', Mock(side_effect=AssertionError('No login-only shortcut')))
 	assert (await rollback.dispatch_account(account, 'account', provider))[0]
-	prepare.assert_awaited_once()
-	request.assert_called_once()
-	assert request.call_args.args[0]['acw_tc'] == 'verified'
+	runner.assert_awaited_once_with(account, 'account', provider)
 
 
 @pytest.mark.parametrize('balance', [None, False, float('nan'), 'invalid'])
@@ -141,7 +140,9 @@ async def test_missing_balances_do_not_erase_success_or_become_zero(monkeypatch,
 	info = {'success': True, 'quota': balance, 'used_quota': 0}
 	monkeypatch.setattr(rollback, '_october_dispatch', AsyncMock(return_value=(True, info, info)))
 	result = await rollback.dispatch_account(
-		AccountConfig(cookies=None), 'account', ProviderConfig(name='anyrouter', domain='https://example.test')
+		AccountConfig(cookies=None, provider='yuecheng'),
+		'account',
+		ProviderConfig(name='yuecheng', domain='https://example.test'),
 	)
 	assert result[0] is True
 	assert result[1]['success'] is False and result[2]['success'] is False

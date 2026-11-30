@@ -40,12 +40,12 @@ def test_futureppo_uses_in_page_requests(monkeypatch):
 	assert config.providers['futureppo'].request_in_page is True
 
 
-def test_other_providers_keep_httpx_path(monkeypatch):
+def test_anyrouter_and_agentrouter_keep_their_required_transports(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)
 	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
 	config = AppConfig.load_from_env()
 
-	assert config.providers['anyrouter'].request_in_page is False
+	assert config.providers['anyrouter'].request_in_page is True
 	assert config.providers['agentrouter'].request_in_page is False
 
 

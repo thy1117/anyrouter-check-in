@@ -2510,7 +2510,14 @@ async def run_gorouter_check_in_in_page(
 			headers[provider_config.api_user_key] = api_user
 
 		return await _check_in_in_authenticated_page(
-			page, account_name, provider_config, headers, settings, status_only=status_only
+			page,
+			account_name,
+			provider_config,
+			headers,
+			settings,
+			status_only=status_only,
+			turnstile_required=provider_config.checkin_turnstile,
+			expected_user_id=str(api_user) if provider_config.name == 'anyrouter' and api_user else None,
 		)
 
 	except Exception as e:
@@ -3286,7 +3293,10 @@ async def _run_account_checkin(account: AccountConfig, account_name: str, provid
 		return await run_ruachat_check_in(account)
 
 	if provider_config.name == 'anyrouter':
-		return verify_anyrouter_login(account, account_name, provider_config)
+		if not account.access_token or not account.api_user:
+			error = 'AnyRouter requires a personal access token and user ID; no check-in submitted'
+			return False, None, attach_check_in_error(None, error)
+		return await run_gorouter_check_in_in_page(account, account_name, provider_config)
 
 	if provider_config.name == 'twinkle':
 		return await run_twinkle_check_in(account, account_name, provider_config)
@@ -3772,8 +3782,8 @@ async def main():
 				if account.provider == 'anyrouter':
 					error = (
 						None
-						if user_info_after and user_info_after.get('login_verified') is True
-						else '未确认登录：缺少账号身份验证结果'
+						if user_info_after and user_info_after.get('checked_in_today') is True
+						else '未确认签到：缺少服务端今日签到状态'
 					)
 				else:
 					# Restore provider-confirmed success, including already-checked
@@ -3809,9 +3819,7 @@ async def main():
 				print(f'[NOTIFY] {account_name} failed, will send notification')
 			elif account.provider == 'anyrouter':
 				balance_text = f'余额 ${after_balance:.2f}' if after_balance is not None else '余额暂不可用'
-				login_success_content.append(
-					f'✅ {account.get_display_name(i)} · 登录成功（按规则计为成功）｜{balance_text}'
-				)
+				login_success_content.append(f'✅ {account.get_display_name(i)} · 今日签到已确认｜{balance_text}')
 			elif account.provider in ('xiaobai', 'sheapi', 'superapi', 'guyscode', 'aiaiai', 'nianhua', 'twinkle'):
 				check_in_success_items.append(
 					{
@@ -3924,13 +3932,13 @@ async def main():
 		if failed_count - len(login_unconfirmed_content):
 			summary.append(f'❌ 失败：{failed_count - len(login_unconfirmed_content)} 个')
 		if login_unconfirmed_content:
-			summary.append(f'⚠️ 登录未确认：{len(login_unconfirmed_content)} 个')
+			summary.append(f'⚠️ 签到未确认：{len(login_unconfirmed_content)} 个')
 		if notification_content:
 			summary.extend(['', '❌ 失败详情', '\n'.join(notification_content)])
 		if login_unconfirmed_content:
-			summary.extend(['', '⚠️ 登录查询详情', '\n'.join(login_unconfirmed_content)])
+			summary.extend(['', '⚠️ 签到查询详情', '\n'.join(login_unconfirmed_content)])
 		if login_success_content:
-			summary.extend(['', '✅ 登录确认成功', '\n'.join(login_success_content)])
+			summary.extend(['', '✅ 今日签到已确认', '\n'.join(login_success_content)])
 		if check_in_success_items:
 			summary.extend(['', '✅ 独立签到成功'])
 			provider_order = ['xiaobai', 'sheapi', 'superapi', 'guyscode', 'aiaiai', 'nianhua', 'twinkle']

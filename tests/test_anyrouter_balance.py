@@ -44,14 +44,14 @@ def install_response(monkeypatch, payload=None, *, statuses=(200,), raw=None):
 
 
 @pytest.mark.parametrize('old,current', [(10, 11), (10, 10), (10, 9), (0, 0.001), (-1, 0)])
-async def test_anyrouter_counts_verified_login_regardless_of_balance_change(monkeypatch, account_setup, old, current):
+def test_anyrouter_counts_verified_login_regardless_of_balance_change(monkeypatch, account_setup, old, current):
 	account, provider = account_setup
 	history = BalanceHistory(account, provider)
 	history.save({'quota': old, 'used_quota': 2}, '2026-11-15 08:00:00')
 	calls = install_response(
 		monkeypatch, {'success': True, 'data': {'id': 7, 'quota': current * 500000, 'used_quota': 1500000}}
 	)
-	success, before, after = await checkin._run_account_checkin(account, 'AnyRouter', provider)
+	success, before, after = checkin.verify_anyrouter_login(account, 'AnyRouter', provider)
 	assert success
 	assert before is None and after['quota'] == current
 	assert after['login_verified'] is True
@@ -60,17 +60,17 @@ async def test_anyrouter_counts_verified_login_regardless_of_balance_change(monk
 	assert 'private-session' not in history.path.read_text()
 
 
-async def test_first_verified_login_succeeds_without_baseline(monkeypatch, account_setup):
+def test_first_verified_login_succeeds_without_baseline(monkeypatch, account_setup):
 	account, provider = account_setup
 	install_response(monkeypatch, {'success': True, 'data': {'id': 7, 'quota': 500000}})
-	success, before, after = await checkin._run_account_checkin(account, 'AnyRouter', provider)
+	success, before, after = checkin.verify_anyrouter_login(account, 'AnyRouter', provider)
 	assert success and before is None
 	assert after['login_verified'] is True
 	assert BalanceHistory(account, provider).load() is None
 
 
 @pytest.mark.parametrize('failure', ['html', 'missing_identity', 'wrong_identity', 'unauthorized'])
-async def test_failed_or_wrong_account_read_preserves_previous_balance(monkeypatch, account_setup, failure):
+def test_failed_or_wrong_account_read_preserves_previous_balance(monkeypatch, account_setup, failure):
 	account, provider = account_setup
 	history = BalanceHistory(account, provider)
 	history.save({'quota': 10, 'used_quota': 0}, '2026-11-15 08:00:00')
@@ -84,14 +84,14 @@ async def test_failed_or_wrong_account_read_preserves_previous_balance(monkeypat
 		install_response(monkeypatch, payload)
 	else:
 		install_response(monkeypatch, {}, statuses=(401, 401))
-	assert not (await checkin._run_account_checkin(account, 'AnyRouter', provider))[0]
+	assert not checkin.verify_anyrouter_login(account, 'AnyRouter', provider)[0]
 	assert history.load()['quota'] == 10
 
 
-async def test_stale_user_header_can_be_removed_for_get_only(monkeypatch, account_setup):
+def test_stale_user_header_can_be_removed_for_get_only(monkeypatch, account_setup):
 	account, provider = account_setup
 	calls = install_response(monkeypatch, {'success': True, 'data': {'id': 7, 'quota': 500000}}, statuses=(401, 200))
-	await checkin._run_account_checkin(account, 'AnyRouter', provider)
+	checkin.verify_anyrouter_login(account, 'AnyRouter', provider)
 	assert provider.api_user_key in calls[0].headers
 	assert provider.api_user_key not in calls[1].headers
 	assert len(calls) == 2

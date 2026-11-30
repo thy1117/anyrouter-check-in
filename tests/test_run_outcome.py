@@ -143,7 +143,9 @@ async def test_main_reports_confirmed_notification_delivery(monkeypatch, capsys,
 		('other', True, None, False, False),
 	],
 )
-async def test_login_success_rule_is_anyrouter_only(monkeypatch, provider, verified, balance, api_success, expected):
+async def test_anyrouter_requires_server_confirmed_checkin(
+	monkeypatch, provider, verified, balance, api_success, expected
+):
 	monkeypatch.delenv('CHECKIN_TARGET_ACCOUNTS', raising=False)
 	monkeypatch.setenv('NOTIFY_EVERY_RUN', 'true')
 	monkeypatch.setattr(checkin.AppConfig, 'load_from_env', lambda: SimpleNamespace(providers={}))
@@ -154,7 +156,7 @@ async def test_login_success_rule_is_anyrouter_only(monkeypatch, provider, verif
 	monkeypatch.setattr(checkin, 'load_balance_hash', lambda: None)
 	monkeypatch.setattr(checkin, 'save_balance_hash', Mock())
 	monkeypatch.setattr(checkin, 'is_debug_enabled', lambda: False)
-	after = {'success': True, 'login_verified': verified, 'quota': balance, 'used_quota': 0}
+	after = {'success': True, 'checked_in_today': verified, 'login_verified': True, 'quota': balance, 'used_quota': 0}
 	if not api_success:
 		after['check_in_error'] = 'Provider did not confirm a check-in'
 	monkeypatch.setattr(checkin, 'check_in_account', AsyncMock(return_value=(api_success, None, after)))
@@ -167,11 +169,11 @@ async def test_login_success_rule_is_anyrouter_only(monkeypatch, provider, verif
 	message = sender.call_args.args[1]
 	if expected:
 		assert message.startswith('✅ 签到结果：1/1 成功')
-		assert '登录成功（按规则计为成功）' in message
+		assert '今日签到已确认' in message
 		assert ('余额暂不可用' if balance is None else '余额 $10.00') in message
 	elif provider == 'anyrouter':
-		assert '登录未确认：1 个' in message
-		assert '缺少账号身份验证结果' in message
+		assert '签到未确认：1 个' in message
+		assert '缺少服务端今日签到状态' in message
 	else:
 		assert 'Provider did not confirm a check-in' in message
 
