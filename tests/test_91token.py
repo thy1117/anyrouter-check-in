@@ -106,6 +106,8 @@ def run_91token_http_only(monkeypatch):
 	monkeypatch.delenv('CHECKIN_91TOKEN_LOGINS', raising=False)
 	monkeypatch.delenv('PROVIDERS', raising=False)
 	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setattr(checkin, '_PROXY_ALLOCATOR', None)
 	app_config = AppConfig.load_from_env()
 	account = AccountConfig.from_dict(HTTP_ONLY_ACCOUNT, 0)
 	assert account.http_only is True
@@ -120,21 +122,36 @@ def run_91token_http_only(monkeypatch):
 	captcha_delay = AsyncMock()
 	monkeypatch.setattr(checkin.asyncio, 'sleep', captcha_delay)
 
-	def forbid_browser_or_proxy(*args, **kwargs):
-		pytest.fail('http_only unexpectedly initiated browser verification or proxy switching')
+	def forbid_browser(*args, **kwargs):
+		pytest.fail('91Token unexpectedly initiated browser verification')
 
 	for name in (
 		'get_waf_cookies_with_browser',
 		'launch_login_context',
-		'resolve_account_proxy_node',
 		'run_gorouter_check_in_in_page',
 		'solve_turnstile_in_page',
 	):
-		monkeypatch.setattr(checkin, name, forbid_browser_or_proxy)
+		monkeypatch.setattr(checkin, name, forbid_browser)
+
+	resolve_proxy = Mock(return_value='test-91token-node')
+	monkeypatch.setattr(checkin, 'resolve_account_proxy_node', resolve_proxy)
+	switched_nodes = []
+
+	from contextlib import contextmanager
+
+	@contextmanager
+	def fake_active_proxy(node_name, *, account_name=''):
+		if node_name:
+			switched_nodes.append(node_name)
+		yield
+
+	monkeypatch.setattr(checkin, 'active_proxy_node', fake_active_proxy)
 
 	client = httpx.AsyncClient
 
 	async def run(*expected_requests, use_account_entrypoint=False, http_only=True, logins=None):
+		resolve_proxy.reset_mock()
+		switched_nodes.clear()
 		account.http_only = http_only
 		if logins is not None:
 			monkeypatch.setenv('CHECKIN_91TOKEN_LOGINS', json.dumps(logins))
@@ -152,14 +169,21 @@ def run_91token_http_only(monkeypatch):
 				raise response
 			return response
 
-		monkeypatch.setattr(
-			httpx, 'AsyncClient', lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs)
-		)
+		def make_client(**kwargs):
+			assert kwargs.pop('proxy', None) == 'http://127.0.0.1:7890'
+			assert kwargs.get('trust_env') is False
+			return client(transport=httpx.MockTransport(handle), **kwargs)
+
+		monkeypatch.setattr(httpx, 'AsyncClient', make_client)
 		if use_account_entrypoint:
 			result = await checkin.check_in_account(account, 0, app_config)
+			resolve_proxy.assert_called_once()
+			assert switched_nodes == ['test-91token-node']
 		else:
 			provider = app_config.providers['91token']
 			result = await checkin._run_account_checkin(account, account.get_display_name(0), provider)
+			resolve_proxy.assert_not_called()
+			assert switched_nodes == []
 		assert not pending
 		uses_password = logins is not None and account.name in logins
 		login_user_id = None
@@ -600,7 +624,160 @@ def test_91token_uses_current_slider_endpoints(monkeypatch):
 	assert provider.captcha_path == CAPTCHA_PATH
 	assert provider.checkin_turnstile is False
 	assert provider.turnstile_header == ''
-	assert provider.use_proxy is False
+	assert provider.use_proxy is True
+
+
+async def test_91token_requires_verified_proxy_and_fails_closed_without_proxy(monkeypatch):
+	from utils.proxy import ProxyNodeSwitchError
+
+	monkeypatch.delenv('CHECKIN_91TOKEN_LOGINS', raising=False)
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
+	monkeypatch.delenv('CHECKIN_PROXY_URL', raising=False)
+	app_config = AppConfig.load_from_env()
+	provider = app_config.providers['91token']
+	account = AccountConfig.from_dict(HTTP_ONLY_ACCOUNT, 0)
+	client_calls = Mock(side_effect=AssertionError('must not make HTTP requests without proxy'))
+	monkeypatch.setattr(httpx, 'AsyncClient', client_calls)
+
+	with pytest.raises(ProxyNodeSwitchError):
+		checkin.resolve_account_proxy_node(account, provider, 0)
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+	assert success is False
+	assert 'proxy' in after['check_in_error']
+	client_calls.assert_not_called()
+
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda: [])
+	with pytest.raises(ProxyNodeSwitchError):
+		checkin.resolve_account_proxy_node(account, provider, 0)
+	success, _, after = await checkin.check_in_account(account, 0, app_config)
+	assert success is False
+	assert after['check_in_error']
+	client_calls.assert_not_called()
+
+
+def _setup_proxied_91token(monkeypatch, tmp_path, ips, pending_requests, *, logins=None):
+	from contextlib import contextmanager
+
+	from utils.proxy import ProxyNodeAllocator
+
+	if logins is None:
+		monkeypatch.delenv('CHECKIN_91TOKEN_LOGINS', raising=False)
+	else:
+		monkeypatch.setenv('CHECKIN_91TOKEN_LOGINS', json.dumps(logins))
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	nodes = list(ips)
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda: nodes)
+	allocator = ProxyNodeAllocator(nodes, state_file=tmp_path / 'state.json')
+	monkeypatch.setattr(checkin, '_PROXY_ALLOCATOR', allocator)
+	monkeypatch.setattr(checkin, 'probe_proxy_ip', lambda node, domain: ips[node])
+
+	@contextmanager
+	def fake_active(node_name, *, account_name=''):
+		yield
+
+	monkeypatch.setattr(checkin, 'active_proxy_node', fake_active)
+	monkeypatch.setattr('captcha_ocr.slider.solve_challenge', Mock(return_value=128))
+	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
+
+	real_async_client = httpx.AsyncClient
+
+	def factory(**kwargs):
+		assert kwargs.pop('proxy', None) == 'http://127.0.0.1:7890'
+		return real_async_client(transport=httpx.MockTransport(lambda req: pending_requests.popleft()[2]), **kwargs)
+
+	monkeypatch.setattr(httpx, 'AsyncClient', factory)
+	return AppConfig.load_from_env()
+
+
+@pytest.mark.parametrize('scenario', ['already_checked', 'login_409'])
+async def test_91token_releases_unused_proxy_allocation_when_no_checkin_submitted(monkeypatch, tmp_path, scenario):
+	if scenario == 'already_checked':
+		pending = deque(
+			[
+				*_login_requests(_login_response(id=2113)),
+				('GET', PROFILE_PATH, _profile_response(2113)),
+				('GET', CHECKIN_STATUS_PATH, _status_response(True)),
+				_logout_request(),
+			]
+		)
+	else:
+		pending = deque(_login_requests(httpx.Response(409, json={'success': False, 'code': 'AUTH_SESSION_LIMIT'})))
+
+	app_config = _setup_proxied_91token(
+		monkeypatch,
+		tmp_path,
+		{'node-a': '8.8.8.8'},
+		pending,
+		logins={'91Token-1121': LOGIN_CREDENTIALS, '91Token-1122': LOGIN_CREDENTIALS},
+	)
+	account1 = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1121', 'api_user': '2113'}, 0)
+	success, _, after = await checkin.check_in_account(account1, 0, app_config)
+	assert success is (scenario == 'already_checked')
+	assert after['check_in_submitted'] is False
+	assert not pending
+	assert json.loads((tmp_path / 'state.json').read_text())['91token'] == {}
+
+	# Next account can reuse the released node/IP because no check-in was submitted.
+	account2 = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1122', 'api_user': '2115'}, 1)
+	assert checkin.resolve_account_proxy_node(account2, app_config.providers['91token'], 1) == 'node-a'
+
+
+async def test_91token_quarantines_node_and_ip_when_ip_already_checked_in(monkeypatch, tmp_path):
+	pending = deque(
+		[
+			('GET', PROFILE_PATH, _profile_response(2113)),
+			('GET', CHECKIN_STATUS_PATH, _status_response(False)),
+			('POST', CAPTCHA_PATH, _captcha_response()),
+			('POST', VERIFY_PATH, _verification_response()),
+			(
+				'POST',
+				CHECKIN_PATH,
+				httpx.Response(200, json={'success': False, 'message': 'This IP address has already checked in today'}),
+			),
+		]
+	)
+	app_config = _setup_proxied_91token(
+		monkeypatch, tmp_path, {'node-a': '8.8.8.8', 'node-b': '8.8.8.8', 'node-c': '1.1.1.1'}, pending
+	)
+	account1 = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1121', 'api_user': '2113'}, 0)
+	success, _, after = await checkin.check_in_account(account1, 0, app_config)
+	assert success is False
+	assert '该 IP 今天已经签到过了' in after['check_in_error']
+	state = json.loads((tmp_path / 'state.json').read_text())['91token']
+	assert '91Token-1121' not in state
+	assert state['__cooldown__:node-a']['ip'] == '8.8.8.8'
+
+	# Both node-a and node-b (sharing 8.8.8.8) are skipped; node-c (1.1.1.1) is assigned.
+	account2 = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1122', 'api_user': '2115'}, 1)
+	assert checkin.resolve_account_proxy_node(account2, app_config.providers['91token'], 1) == 'node-c'
+
+
+async def test_91token_keeps_proxy_allocation_locked_after_confirmed_checkin(monkeypatch, tmp_path):
+	pending = deque(
+		[
+			('GET', PROFILE_PATH, _profile_response(2113)),
+			('GET', CHECKIN_STATUS_PATH, _status_response(False)),
+			('POST', CAPTCHA_PATH, _captcha_response()),
+			('POST', VERIFY_PATH, _verification_response()),
+			('POST', CHECKIN_PATH, httpx.Response(200, json={'success': True})),
+			('GET', CHECKIN_STATUS_PATH, _status_response(True)),
+			('GET', PROFILE_PATH, _profile_response(2113)),
+		]
+	)
+	app_config = _setup_proxied_91token(
+		monkeypatch, tmp_path, {'node-a': '8.8.8.8', 'node-b': '8.8.8.8', 'node-c': '1.1.1.1'}, pending
+	)
+	account1 = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1121', 'api_user': '2113'}, 0)
+	success, _, after = await checkin.check_in_account(account1, 0, app_config)
+	assert success is True
+	assert after['check_in_submitted'] is True
+
+	account2 = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1122', 'api_user': '2115'}, 1)
+	assert checkin.resolve_account_proxy_node(account2, app_config.providers['91token'], 1) == 'node-c'
 
 
 @pytest.mark.parametrize('stage', ['issue', 'verify', 'token'])

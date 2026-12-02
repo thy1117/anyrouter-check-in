@@ -2700,7 +2700,7 @@ def resolve_account_proxy_node(account: AccountConfig, provider_config, provider
 	if account.proxy_node or provider_config.proxy_node or provider_config.proxy_nodes:
 		raise ValueError(f'Provider "{account.provider}" contains a fixed proxy node configuration')
 	# 未启用代理或本地无 Mihomo 端点（如本地/测试）时不切换节点。
-	requires_distinct_ip = account.provider == 'sheapi'
+	requires_distinct_ip = account.provider in {'sheapi', '91token'}
 	if not provider_config.use_proxy or not get_proxy_server(use_proxy=provider_config.use_proxy):
 		if requires_distinct_ip:
 			raise ProxyNodeSwitchError(f'{account.provider} requires a proxy with a verified distinct exit IP')
@@ -2855,7 +2855,34 @@ async def _91token_dashboard_login(client: httpx.AsyncClient, username: str, pas
 	return token, sid, user
 
 
-async def run_91token_check_in(account: AccountConfig) -> tuple[bool, dict | None, dict | None]:
+def _finalize_91token_proxy_allocation(
+	account: AccountConfig,
+	result: tuple[bool, dict | None, dict | None],
+) -> None:
+	if _PROXY_ALLOCATOR is None or not account.name:
+		return
+	success, _before, after = result
+	if not isinstance(after, dict):
+		return
+	if after.get('check_in_submitted') is False:
+		_PROXY_ALLOCATOR.release(account.provider, account.name)
+	elif not success and '该 IP 今天已经签到过了' in str(after.get(CHECK_IN_ERROR_KEY, '')):
+		_PROXY_ALLOCATOR.quarantine(account.provider, account.name)
+
+
+async def run_91token_check_in(
+	account: AccountConfig,
+	provider_config=None,
+) -> tuple[bool, dict | None, dict | None]:
+	result = await _run_91token_check_in_impl(account, provider_config)
+	_finalize_91token_proxy_allocation(account, result)
+	return result
+
+
+async def _run_91token_check_in_impl(
+	account: AccountConfig,
+	provider_config=None,
+) -> tuple[bool, dict | None, dict | None]:
 	before: dict | None = None
 	submitted = False
 	phase = 'not_submitted'
@@ -2904,10 +2931,22 @@ async def run_91token_check_in(account: AccountConfig) -> tuple[bool, dict | Non
 	headers = {'Accept': 'application/json', 'New-Api-User': expected_id}
 	if not password_login:
 		headers['Authorization'] = f'Bearer {access_token}'
+	use_proxy = provider_config.use_proxy if provider_config is not None else True
+	client_kwargs: dict = {
+		'base_url': 'https://91token.com',
+		'headers': headers,
+		'trust_env': False,
+		'follow_redirects': False,
+		'timeout': 30.0,
+	}
+	proxy_url = get_proxy_server(use_proxy=use_proxy)
+	if proxy_url:
+		client_kwargs['proxy'] = proxy_url
+		print(f'[INFO] {account.name or "91Token"}: HTTP client proxy enabled')
+	elif use_proxy:
+		return failed('91Token requires a proxy with a verified distinct exit IP')
 	try:
-		async with httpx.AsyncClient(
-			base_url='https://91token.com', headers=headers, trust_env=False, follow_redirects=False, timeout=30.0
-		) as client:
+		async with httpx.AsyncClient(**client_kwargs) as client:
 			session_id = None
 			try:
 				if password_login:
@@ -3322,9 +3361,6 @@ async def check_in_account(
 	provider_account_index: int = 0,
 ):
 	"""为单个账号执行签到操作"""
-	if account.provider == '91token':
-		return await run_91token_check_in(account)
-
 	account_name = account.get_display_name(account_index)
 	print(f'\n[PROCESSING] Starting to process {account_name}')
 
@@ -3356,7 +3392,7 @@ async def check_in_account(
 
 async def _run_account_checkin(account: AccountConfig, account_name: str, provider_config):
 	if account.provider == '91token':
-		return await run_91token_check_in(account)
+		return await run_91token_check_in(account, provider_config)
 	if account.provider == 'ruachat':
 		return await run_ruachat_check_in(account)
 
