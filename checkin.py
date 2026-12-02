@@ -2732,6 +2732,33 @@ def _parse_91token_http_response(response: httpx.Response) -> dict | None:
 	return payload
 
 
+def _91token_rejection_reason(response: httpx.Response) -> str:
+	"""只向公开日志写入已知的站点提示，登录响应可能包含凭据。"""
+	if response.headers.get('cf-mitigated', '').strip().lower() == 'challenge':
+		return '请在官网完成网页验证'
+	try:
+		payload = response.json()
+	except (ValueError, RecursionError):
+		return ''
+	if not isinstance(payload, dict) or payload.get('success') is not False:
+		return ''
+	if payload.get('code') == 'AUTH_SESSION_LIMIT':
+		return '活跃登录会话已达上限，请在官网「安全与访问」退出其他会话'
+	if payload.get('code') == 'AUTH_SESSION_ISSUANCE_LIMIT':
+		return '近期登录次数过多，请稍后再登录'
+	message = payload.get('message')
+	for english, chinese in (
+		('Already checked in today', '今日已签到'),
+		('This IP address has already checked in today', '该 IP 今天已经签到过了'),
+		('Check-in failed: quota update error', '签到失败：更新额度出错'),
+		('Check-in failed, please try again later', '签到失败，请稍后重试'),
+		('Turnstile token is empty', '请在官网完成网页验证'),
+	):
+		if message in (english, chinese):
+			return chinese
+	return '站点拒绝了请求，请在官网查看提示'
+
+
 async def _91token_captcha_token(client: httpx.AsyncClient, path: str) -> str:
 	from captcha_ocr.slider import solve_challenge
 
@@ -2801,7 +2828,8 @@ async def _91token_dashboard_login(client: httpx.AsyncClient, username: str, pas
 	payload = _parse_91token_http_response(response)
 	bundle = payload.get('data') if payload is not None else None
 	if not isinstance(bundle, dict):
-		raise ValueError(f'91Token dashboard login rejected (HTTP {response.status_code}); login not repeated')
+		reason = _91token_rejection_reason(response) or '请在官网登录时查看提示'
+		raise ValueError(f'91Token dashboard login rejected (HTTP {response.status_code}): {reason}')
 	token, expires, session, user = (
 		bundle.get(key) for key in ('access_token', 'access_expires_at', 'session', 'user')
 	)
@@ -2937,21 +2965,27 @@ async def run_91token_check_in(account: AccountConfig) -> tuple[bool, dict | Non
 					return failed(f'91Token reward verification: {exc}')
 				submitted = True
 				phase = 'submitted_unconfirmed'
+				reason = ''
 				try:
 					response = await client.post(checkin_path, headers={'X-Captcha-Token': token})
 				except httpx.HTTPError:
 					pass
 				else:
+					reason = _91token_rejection_reason(response)
 					if 300 <= response.status_code < 500 or (
-						response.status_code == 200 and _parse_91token_http_response(response) is None
+						response.status_code == 200 and reason and reason != '今日已签到'
 					):
 						phase = 'submission_rejected'
-						return failed(f'91Token check-in rejected (HTTP {response.status_code}); not resubmitted')
+						return failed(
+							f'91Token check-in rejected (HTTP {response.status_code}): {reason or "请在官网查看提示"}'
+						)
 				response = await client.get(checkin_path, params={'month': month})
 				payload = _parse_91token_http_response(response)
 				data = payload.get('data') if payload is not None else None
 				stats = data.get('stats') if isinstance(data, dict) else None
 				if not isinstance(stats, dict) or stats.get('checked_in_today') is not True:
+					if reason == '今日已签到':
+						return failed('91Token 提示今日已签到，但当前账号的签到记录尚未确认')
 					return failed(f'91Token check-in was not confirmed (HTTP {response.status_code}); not resubmitted')
 				after = {'success': False}
 				try:
