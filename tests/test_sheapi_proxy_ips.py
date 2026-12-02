@@ -104,7 +104,40 @@ def test_only_sheapi_enables_ip_verification(monkeypatch, tmp_path):
 	for provider in ('guyscode', 'sheapi'):
 		account = AccountConfig(cookies=None, provider=provider, name='one')
 		assert checkin.resolve_account_proxy_node(account, providers.get_provider(provider), 0) == 'a'
+	assert probe.call_count == 1
 	probe.assert_called_once_with('a', 'https://www.sheapi.top')
+
+
+def test_91token_enables_ip_verification_and_fails_closed(monkeypatch, tmp_path):
+	import checkin
+	from utils.config import AccountConfig, AppConfig
+
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda: ['a', 'b'])
+	allocator = ProxyNodeAllocator(['a', 'b'], state_file=tmp_path / 'state.json')
+	monkeypatch.setattr(checkin, '_PROXY_ALLOCATOR', allocator)
+	probe = Mock(return_value='8.8.8.8')
+	monkeypatch.setattr(checkin, 'probe_proxy_ip', probe)
+	provider = AppConfig.load_from_env().get_provider('91token')
+	account = AccountConfig(cookies=None, provider='91token', name='91Token-1121')
+	assert checkin.resolve_account_proxy_node(account, provider, 0) == 'a'
+	probe.assert_called_once_with('a', 'https://91token.com')
+
+	monkeypatch.delenv('CHECKIN_PROXY_URL', raising=False)
+	with pytest.raises(ProxyNodeSwitchError):
+		checkin.resolve_account_proxy_node(account, provider, 0)
+
+
+def test_allocator_release_and_quarantine_block_shared_ips(tmp_path):
+	path = tmp_path / 'state.json'
+	ips = {'a': '8.8.8.8', 'b': '8.8.8.8', 'c': '1.1.1.1'}
+	allocator = ProxyNodeAllocator(list(ips), state_file=path)
+	assert allocator.assign('91token', '91Token-1121', ip_probe=ips.__getitem__) == 'a'
+	allocator.release('91token', '91Token-1121')
+	assert allocator.assign('91token', '91Token-1122', ip_probe=ips.__getitem__) == 'a'
+
+	allocator.quarantine('91token', '91Token-1122')
+	assert allocator.assign('91token', '91Token-1123', ip_probe=ips.__getitem__) == 'c'
 
 
 @pytest.mark.asyncio

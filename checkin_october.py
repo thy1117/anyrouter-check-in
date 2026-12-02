@@ -144,6 +144,7 @@ def configure_engine():
 	"""Install bounded compatibility changes into the frozen engine only."""
 	october._run_account_checkin = dispatch_account
 	october.load_accounts_config = load_current_accounts
+	october.resolve_account_proxy_node = current.resolve_account_proxy_node
 	# These parsers reject absent/invalid balance data, instead of making it $0.
 	october.newapi_quota_pair = current.newapi_quota_pair
 	october.get_user_info = current.get_user_info

@@ -306,7 +306,7 @@ class AppConfig:
 				check_in_status_path='/api/user/daily-reward',
 				user_info_path='/api/user/self',
 				api_user_key='New-Api-User',
-				use_proxy=False,
+				use_proxy=True,
 				captcha_path='/api/user/daily-reward/captcha',
 			),
 			'chuanapi': ProviderConfig(

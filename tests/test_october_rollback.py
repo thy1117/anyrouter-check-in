@@ -24,6 +24,7 @@ def configured(monkeypatch):
 	for name in (
 		'_run_account_checkin',
 		'load_accounts_config',
+		'resolve_account_proxy_node',
 		'newapi_quota_pair',
 		'get_user_info',
 		'parse_user_info_response',
@@ -371,3 +372,23 @@ async def test_notification_ends_with_single_account_sites_even_with_missing_mul
 		'✅ SuperQiyu-554',
 		'✅ 月城公益站-thy1117',
 	]
+
+
+async def test_october_check_in_account_uses_distinct_proxy_resolver_for_91token(monkeypatch, configured):
+	account = AccountConfig(cookies=None, provider='91token', name='91Token-1121', api_user='2113', access_token='pat')
+	provider = AppConfig.load_from_env().providers['91token']
+	monkeypatch.setattr(
+		configured.AppConfig, 'load_from_env', lambda: SimpleNamespace(get_provider=lambda name: provider)
+	)
+	resolver = Mock(return_value='node-a')
+	monkeypatch.setattr(configured, 'resolve_account_proxy_node', resolver)
+	monkeypatch.setattr(
+		configured, 'active_proxy_node', lambda node, account_name='': __import__('contextlib').nullcontext()
+	)
+	runner = AsyncMock(return_value=(True, {'success': True}, {'success': True}))
+	monkeypatch.setattr(checkin, 'run_91token_check_in', runner)
+	assert (
+		await configured.check_in_account(account, 0, configured.AppConfig.load_from_env(), provider_account_index=0)
+	)[0] is True
+	resolver.assert_called_once_with(account, provider, 0)
+	runner.assert_awaited_once_with(account, provider)

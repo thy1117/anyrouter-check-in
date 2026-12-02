@@ -73,7 +73,7 @@ class ProxyNodeAllocator:
 
 			taken = {entry['node'] for key, entry in assignments.items() if key != account}
 			taken.update(excluded)
-			taken_ips = {entry.get('ip') for key, entry in assignments.items() if key != account}
+			taken_ips = {entry.get('ip') for key, entry in assignments.items() if key != account and entry.get('ip')}
 			candidates = list(self.nodes)
 			if ip_probe and existing and existing['node'] in candidates:
 				candidates.remove(existing['node'])
@@ -111,6 +111,39 @@ class ProxyNodeAllocator:
 
 	def replace(self, provider, account, failed_node):
 		return self._allocate(provider, account, excluded={failed_node}, reuse_existing=False)
+
+	def release(self, provider, account):
+		"""释放未提交签到的账号节点占用，不冷却节点。"""
+		with self._lock:
+			state = self._read()
+			provider_state = state.get(provider)
+			if not isinstance(provider_state, dict) or account not in provider_state:
+				return
+			provider_state.pop(account, None)
+			state[provider] = provider_state
+			self._write(state)
+
+	def quarantine(self, provider, account, node=None, *, ip=None):
+		"""将当日已被占用的出口节点及 IP 标入 24h 冷却，防止后续复用。"""
+		with self._lock:
+			state = self._read()
+			now = self.now()
+			cutoff = now - timedelta(hours=24)
+			assignments = {
+				key: value
+				for key, value in state.get(provider, {}).items()
+				if datetime.fromisoformat(value['assigned_at']) > cutoff
+			}
+			existing = assignments.pop(account, None)
+			bad_node = node or (existing.get('node') if isinstance(existing, dict) else None)
+			bad_ip = ip or (existing.get('ip') if isinstance(existing, dict) else None)
+			if bad_node:
+				entry = {'node': bad_node, 'assigned_at': now.isoformat()}
+				if bad_ip:
+					entry['ip'] = bad_ip
+				assignments[f'__cooldown__:{bad_node}'] = entry
+			state[provider] = assignments
+			self._write(state)
 
 
 def get_mihomo_nodes(group_name: str = 'CHECKIN', controller_port: int | None = None) -> list[str]:
