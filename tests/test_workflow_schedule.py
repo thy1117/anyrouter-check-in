@@ -73,11 +73,12 @@ def test_removed_account_secrets_are_not_wired_into_workflow():
 		assert f'EXTRA_ACCOUNTS_{removed_slot}: ' not in text
 
 
-def test_aiaiai_secret_is_wired_into_workflow():
-	text = WORKFLOW.read_text(encoding='utf-8')
-
-	assert 'EXTRA_ACCOUNTS_11: ${{ secrets.EXTRA_ACCOUNTS_11 }}' in text
-	assert 'EXTRA_ACCOUNTS_40: ${{ secrets.EXTRA_ACCOUNTS_40 }}' in text
+def test_retired_aiaiai_slots_are_absent_from_every_workflow():
+	retired = {f'EXTRA_ACCOUNTS_{n}' for n in (11, 40, 53, 66)}
+	for workflow in WORKFLOW.parent.iterdir():
+		if workflow.suffix in {'.yml', '.yaml'}:
+			identifiers = set(re.findall(r'\bEXTRA_ACCOUNTS_\d+\b', workflow.read_text(encoding='utf-8')))
+			assert not retired & identifiers
 
 
 def test_motomoto_secret_is_wired_into_workflow():
