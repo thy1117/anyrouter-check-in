@@ -11,6 +11,12 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def isolate_runner_environment(monkeypatch):
+	"""Runner-specific tests opt in explicitly; captured stdout is not an Actions runner."""
+	monkeypatch.delenv('GITHUB_ACTIONS', raising=False)
+
+
+@pytest.fixture(autouse=True)
 def block_real_network(monkeypatch):
 	"""Tests must use mock transports, never real accounts, sites or webhooks."""
 	original = socket.socket.connect

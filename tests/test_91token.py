@@ -377,6 +377,18 @@ async def test_password_login_rejection_is_not_retried_or_leaked(run_91token_htt
 	assert 'test-password-91' not in capsys.readouterr().out + str(after)
 
 
+@pytest.mark.parametrize(
+	('status', 'code', 'reason'),
+	[(409, 'AUTH_SESSION_LIMIT', '退出其他会话'), (429, 'AUTH_SESSION_ISSUANCE_LIMIT', '稍后再登录')],
+)
+async def test_91token_reports_the_site_login_limit(run_91token_http_only, status, code, reason):
+	response = httpx.Response(status, json={'success': False, 'code': code, 'message': 'private-response'})
+	success, _, after = await run_91token_http_only(*_login_requests(response), logins=LOGIN_SECRET)
+	assert not success and not after['check_in_submitted']
+	assert reason in after['check_in_error']
+	assert 'private-response' not in after['check_in_error']
+
+
 @pytest.mark.parametrize('logout_response', [httpx.Response(500), httpx.ReadTimeout('test-dashboard-sid')])
 async def test_logout_failure_does_not_undo_confirmed_status(run_91token_http_only, capsys, logout_response):
 	success, _, _ = await run_91token_http_only(
@@ -522,14 +534,16 @@ async def test_91token_verifies_slider_submits_once_and_confirms_status(
 	assert after['check_in_phase'] == 'confirmed'
 
 
-@pytest.mark.parametrize('failure', ['turnstile', 'verification_page', 'redirect'])
+@pytest.mark.parametrize('failure', ['turnstile', 'verification_page', 'redirect', 'unknown_reason'])
 async def test_91token_http_only_stops_after_a_rejected_submission(run_91token_http_only, failure):
 	if failure == 'turnstile':
 		response = httpx.Response(200, json={'success': False, 'message': 'Turnstile token is empty'})
 	elif failure == 'verification_page':
 		response = httpx.Response(403, text='<html>Website verification required</html>')
-	else:
+	elif failure == 'redirect':
 		response = httpx.Response(307, headers={'Location': '/profile'})
+	else:
+		response = httpx.Response(200, json={'success': False, 'message': 'private-response'})
 
 	success, before, after = await run_91token_http_only(
 		('GET', PROFILE_PATH, _profile_response()),
@@ -542,8 +556,38 @@ async def test_91token_http_only_stops_after_a_rejected_submission(run_91token_h
 	assert success is False
 	assert before['success'] is True
 	assert after['check_in_error']
+	assert 'private-response' not in after['check_in_error']
 	assert after['check_in_submitted'] is True
 	assert after['check_in_phase'] == 'submission_rejected'
+
+
+@pytest.mark.parametrize(
+	('message', 'checked_today', 'reason'),
+	[
+		('Already checked in today', True, ''),
+		('今日已签到', False, '今日已签到'),
+		('This IP address has already checked in today', False, '该 IP 今天已经签到过了'),
+	],
+)
+async def test_91token_distinguishes_account_and_ip_checkins(run_91token_http_only, message, checked_today, reason):
+	response = httpx.Response(200, json={'success': False, 'message': message})
+	requests = [
+		('GET', PROFILE_PATH, _profile_response()),
+		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
+		('POST', CAPTCHA_PATH, _captcha_response()),
+		('POST', VERIFY_PATH, _verification_response()),
+		('POST', CHECKIN_PATH, response),
+	]
+	if message != 'This IP address has already checked in today':
+		requests.append(('GET', CHECKIN_STATUS_PATH, _status_response(checked_today)))
+	if checked_today:
+		requests.append(('GET', PROFILE_PATH, _profile_response()))
+	success, _, after = await run_91token_http_only(*requests, use_account_entrypoint=True)
+	assert success is checked_today
+	if success:
+		assert after['checked_in_today'] is True
+	else:
+		assert reason in after['check_in_error']
 
 
 def test_91token_uses_current_slider_endpoints(monkeypatch):
@@ -605,15 +649,14 @@ async def test_91token_never_submits_expired_challenge_or_token(monkeypatch, run
 	assert after['check_in_submitted'] is False
 
 
-@pytest.mark.parametrize('submission', ['gateway_error', 'transport_error'])
+@pytest.mark.parametrize('submission', [httpx.Response(502), httpx.ReadTimeout('private-request'), httpx.Response(200)])
 async def test_91token_uncertain_submission_is_confirmed_without_replay(run_91token_http_only, submission, capsys):
-	response = httpx.Response(502) if submission == 'gateway_error' else httpx.ReadTimeout('private-request')
 	success, _before, after = await run_91token_http_only(
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, _captcha_response()),
 		('POST', VERIFY_PATH, _verification_response()),
-		('POST', CHECKIN_PATH, response),
+		('POST', CHECKIN_PATH, submission),
 		('GET', CHECKIN_STATUS_PATH, _status_response(True)),
 		('GET', PROFILE_PATH, _profile_response()),
 	)
