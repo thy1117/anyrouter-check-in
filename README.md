@@ -412,8 +412,9 @@ Zero.cat（`https://zero.cat/profile`）使用 NewAPI 的个人访问令牌（`a
 | 91Token-1125 | 2120 | `EXTRA_ACCOUNTS_146` |
 | 91Token-1126 | 见 Secret | `CHECKIN_ACCOUNT_1126`（载入分片 147） |
 | 91Token-1127 | 见 Secret | `CHECKIN_ACCOUNT_1127`（载入分片 148） |
+| 91Token-1128 | 5289 | `EXTRA_ACCOUNTS_159`（`production` Environment Secret） |
 
-签到接口还要求有效的网页登录会话，个人访问令牌不能替代它。`CHECKIN_91TOKEN_LOGINS` Secret 按完整账号名映射 `username` 和 `password`，配置十个密码账号（1117～1127，跳过 1124）；1117 原使用 LinuxDO OAuth，设置本站密码后也使用相同登录流程。脚本先读取公开登录设置，完成 `/api/captcha/login` 拼图验证，再向 `/api/user/login` 登录；核对返回的用户 ID 和用户名后，保留登录 Cookie，使用新签发的 Bearer token 和 `X-Auth-Session` 访问签到接口。临时会话在流程结束后注销，密码和会话令牌不写入文件。
+签到接口还要求有效的网页登录会话，个人访问令牌不能替代它。`CHECKIN_91TOKEN_LOGINS` Secret 按完整账号名映射 `username` 和 `password`，配置十个密码账号（1117～1127，跳过 1124）；1117 原使用 LinuxDO OAuth，设置本站密码后也使用相同登录流程。新增账号 `91Token-1128` 直接在 `EXTRA_ACCOUNTS_159` 中提供 `username` 和 `password`。脚本先读取公开登录设置，完成 `/api/captcha/login` 拼图验证，再向 `/api/user/login` 登录；核对返回的用户 ID 和用户名后，保留登录 Cookie，使用新签发的 Bearer token 和 `X-Auth-Session` 访问签到接口。临时会话在流程结束后注销，密码和会话令牌不写入文件。
 
 登录后读取 `/api/user/daily-reward?month=YYYY-MM`，已签到则跳过；未签到时向 `/api/user/daily-reward/captcha` 获取独立的领奖拼图，用背景和透明拼块匹配横坐标，再提交至 `/api/user/daily-reward/captcha/verify`。验证返回的一次性令牌仅通过 `X-Captcha-Token` 请求头用于本账号的领奖请求，不与登录验证码令牌混用。
 
@@ -719,6 +720,7 @@ MotoMoto（<https://motomoto.lol/console/personal>）使用 NewAPI，签到接�
 在仓库 Settings -> Environments -> production -> Environment secrets 中添加：
 
 - `PROXY_SUBSCRIPTION_URL`：Clash/Mihomo 订阅链接。设置后，workflow 会运行 `scripts/setup_mihomo_proxy.sh`，启动本地代理并写入 `CHECKIN_PROXY_URL`。
+- `PROXY_SUBSCRIPTION_URL_2`（可选）：第二个 Clash/Mihomo 订阅链接；设置后会与主订阅一并挂载进 `CHECKIN` 节点池，用于扩充可用独立出口 IP。
 
 本地运行时也可以直接使用已有代理：
 

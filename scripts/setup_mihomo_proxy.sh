@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 通过 mihomo 拉取订阅、启动本地代理并探测可用节点。
 # 环境变量:
-#   PROXY_SUBSCRIPTION_URL  Clash/Mihomo 订阅链接
-#   PROXY_NODES             换行分隔的 vless://、vmess:// 或 socks:// 节点（私有 Secret）
+#   PROXY_SUBSCRIPTION_URL    Clash/Mihomo 订阅链接
+#   PROXY_SUBSCRIPTION_URL_2  可选；第二个 Clash/Mihomo 订阅链接，与主订阅合并进 CHECKIN 节点池
+#   PROXY_NODES               换行分隔的 vless://、vmess:// 或 socks:// 节点（私有 Secret）
 #   PROXY_TEST_URL          探测目标，默认 https://www.google.com/generate_204
 #   PROXY_REQUIRED          true 时探测失败则退出 1
 #   PROXY_PORT              本地 mixed-port，默认 7890
@@ -10,7 +11,7 @@
 
 set -euo pipefail
 
-if [[ -z "${PROXY_SUBSCRIPTION_URL:-}" && -z "${PROXY_NODES:-}" ]]; then
+if [[ -z "${PROXY_SUBSCRIPTION_URL:-}" && -z "${PROXY_SUBSCRIPTION_URL_2:-}" && -z "${PROXY_NODES:-}" ]]; then
 	echo "[INFO] No proxy subscription or node list configured, skip proxy setup"
 	exit 0
 fi
@@ -40,12 +41,41 @@ gunzip -f "${ARCHIVE}"
 chmod +x "mihomo-linux-amd64-${MIHOMO_VERSION}"
 MIHOMO_BIN="${PROXY_DIR}/mihomo-linux-amd64-${MIHOMO_VERSION}"
 
-if [[ -n "${PROXY_SUBSCRIPTION_URL:-}" ]]; then
-	echo "[INFO] Using remote Mihomo subscription provider"
-	PROXY_PROVIDER_BLOCK="type: http
-    url: \"${PROXY_SUBSCRIPTION_URL}\"
+PROXY_PROVIDERS_YAML=""
+CHECKIN_USE_YAML=""
+SUB_EXCLUDE_FILTER='剩余流量|套餐到期|建议：|丢失|官网|丨V6'
+
+append_subscription_provider() {
+	local provider_name="$1"
+	local sub_url="$2"
+	local sub_path="$3"
+	local quoted_url
+	quoted_url="$(SUB_URL="${sub_url}" python3 -c 'import json, os; print(json.dumps(os.environ["SUB_URL"]))')"
+	PROXY_PROVIDERS_YAML+="  ${provider_name}:
+    type: http
+    url: ${quoted_url}
+    proxy: DIRECT
     interval: 3600
-    path: ./subscription.yaml"
+    path: ${sub_path}
+    exclude-filter: \"${SUB_EXCLUDE_FILTER}\"
+    health-check:
+      enable: true
+      interval: 300
+      url: https://www.gstatic.com/generate_204
+"
+	CHECKIN_USE_YAML+="      - ${provider_name}
+"
+}
+
+if [[ -n "${PROXY_SUBSCRIPTION_URL:-}" || -n "${PROXY_SUBSCRIPTION_URL_2:-}" ]]; then
+	if [[ -n "${PROXY_SUBSCRIPTION_URL:-}" ]]; then
+		echo "[INFO] Using remote Mihomo subscription provider"
+		append_subscription_provider "subscription" "${PROXY_SUBSCRIPTION_URL}" "./subscription.yaml"
+	fi
+	if [[ -n "${PROXY_SUBSCRIPTION_URL_2:-}" ]]; then
+		echo "[INFO] Using second remote Mihomo subscription provider"
+		append_subscription_provider "subscription_2" "${PROXY_SUBSCRIPTION_URL_2}" "./subscription_2.yaml"
+	fi
 elif [[ -n "${PROXY_NODES:-}" ]]; then
 	echo "[INFO] Converting private proxy nodes to a local Mihomo provider..."
 	PROXY_NODES="${PROXY_NODES}" python3 - > subscription.yaml <<'PY'
@@ -177,8 +207,16 @@ for node in nodes:
 		else:
 			print(f'    {key}: {str(value).lower()}')
 PY
-	PROXY_PROVIDER_BLOCK='type: file
-    path: ./subscription.yaml'
+	PROXY_PROVIDERS_YAML="  subscription:
+    type: file
+    path: ./subscription.yaml
+    health-check:
+      enable: true
+      interval: 300
+      url: https://www.gstatic.com/generate_204
+"
+	CHECKIN_USE_YAML="      - subscription
+"
 fi
 
 cat > config.yaml <<EOF
@@ -191,19 +229,12 @@ log-level: warning
 unified-delay: true
 
 proxy-providers:
-  subscription:
-    ${PROXY_PROVIDER_BLOCK}
-    health-check:
-      enable: true
-      interval: 300
-      url: https://www.gstatic.com/generate_204
-
+${PROXY_PROVIDERS_YAML}
 proxy-groups:
   - name: CHECKIN
     type: select
     use:
-      - subscription
-
+${CHECKIN_USE_YAML}
 rules:
   - MATCH,CHECKIN
 EOF
@@ -261,6 +292,24 @@ if [[ "${READY}" != "true" ]]; then
 		exit 1
 	fi
 	exit 0
+fi
+
+if [[ -n "${PROXY_SUBSCRIPTION_URL_2:-}" ]]; then
+	SUB2_READY=false
+	for attempt in $(seq 1 10); do
+		PROVIDERS_JSON="$(curl -fsS "http://127.0.0.1:${CONTROLLER_PORT}/providers/proxies" 2>/dev/null || true)"
+		if [[ -z "${PROVIDERS_JSON}" ]]; then
+			break
+		fi
+		if python3 -c 'import json, sys; data = json.load(sys.stdin); sys.exit(0 if data.get("providers", {}).get("subscription_2", {}).get("proxies") else 1)' <<<"${PROVIDERS_JSON}" 2>/dev/null; then
+			SUB2_READY=true
+			break
+		fi
+		sleep 1
+	done
+	if [[ "${SUB2_READY}" != "true" && -n "${PROVIDERS_JSON:-}" ]]; then
+		echo "[WARN] Second subscription provider did not finish loading within 10s; continuing with available nodes"
+	fi
 fi
 
 echo "[SUCCESS] Proxy is ready: ${PROXY_URL}"

@@ -138,6 +138,7 @@ jobs:
     - name: 配置 Mihomo 代理池
       env:
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
+        PROXY_SUBSCRIPTION_URL_2: ${{ secrets.PROXY_SUBSCRIPTION_URL_2 }}
         
         MIHOMO_VERSION: v1.19.27
         PROXY_REQUIRED: true
@@ -238,6 +239,7 @@ jobs:
         EXTRA_ACCOUNTS_156: ${{ secrets.EXTRA_ACCOUNTS_156 }}
         EXTRA_ACCOUNTS_157: ${{ secrets.EXTRA_ACCOUNTS_157 }}
         EXTRA_ACCOUNTS_158: ${{ secrets.EXTRA_ACCOUNTS_158 }}
+        EXTRA_ACCOUNTS_159: ${{ secrets.EXTRA_ACCOUNTS_159 }}
         CHECKIN_91TOKEN_LOGINS: ${{ secrets.CHECKIN_91TOKEN_LOGINS }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         EXTRA_PROVIDERS: ${{ secrets.EXTRA_PROVIDERS }}
@@ -558,6 +560,7 @@ jobs:
     - name: 配置生产节点池（不加载账号凭据）
       env:
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
+        PROXY_SUBSCRIPTION_URL_2: ${{ secrets.PROXY_SUBSCRIPTION_URL_2 }}
         PROXY_TEST_URL: https://www.sheapi.top/api/status
         MIHOMO_VERSION: v1.19.27
         PROXY_REQUIRED: true

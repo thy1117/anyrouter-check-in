@@ -3,7 +3,75 @@ import os
 import subprocess
 from pathlib import Path
 
+import yaml  # type: ignore[import-untyped]
+
 SCRIPT = Path(__file__).parent.parent / 'scripts' / 'setup_mihomo_proxy.sh'
+SETUP_SCRIPT = SCRIPT
+
+
+def _run_setup_with_stub_tools(tmp_path: Path, extra_env: dict[str, str]) -> tuple[dict, str]:
+	bin_dir = tmp_path / 'bin'
+	bin_dir.mkdir(parents=True)
+
+	curl_stub = bin_dir / 'curl'
+	curl_stub.write_text(
+		'#!/usr/bin/env bash\n'
+		'out=""\n'
+		'while [[ $# -gt 0 ]]; do\n'
+		'  case "$1" in\n'
+		'    -o) out="$2"; shift 2 ;;\n'
+		'    *) shift ;;\n'
+		'  esac\n'
+		'done\n'
+		'if [[ -n "$out" ]]; then\n'
+		'  : > "$out"\n'
+		'fi\n'
+		'exit 0\n',
+		encoding='utf-8',
+	)
+	curl_stub.chmod(0o755)
+
+	gunzip_stub = bin_dir / 'gunzip'
+	gunzip_stub.write_text(
+		'#!/usr/bin/env bash\n'
+		'target="${@: -1}"\n'
+		'bin="${target%.gz}"\n'
+		'cat <<\'MIHOMO\' > "$bin"\n'
+		'#!/usr/bin/env bash\n'
+		'sleep 10\n'
+		'MIHOMO\n'
+		'rm -f "$target"\n',
+		encoding='utf-8',
+	)
+	gunzip_stub.chmod(0o755)
+
+	runner_temp = tmp_path / 'runner_temp'
+	runner_temp.mkdir()
+	github_env = tmp_path / 'github_env'
+	github_env.write_text('', encoding='utf-8')
+
+	env = {
+		'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+		'RUNNER_TEMP': str(runner_temp),
+		'GITHUB_ENV': str(github_env),
+		'PROXY_SUBSCRIPTION_URL': '',
+		'PROXY_SUBSCRIPTION_URL_2': '',
+		'PROXY_NODES': '',
+		'PROXY_REQUIRED': 'true',
+		**extra_env,
+	}
+	try:
+		subprocess.run(['bash', str(SETUP_SCRIPT)], env=env, check=True, capture_output=True, text=True)
+	finally:
+		pid_file = runner_temp / 'checkin-proxy' / 'mihomo.pid'
+		if pid_file.exists():
+			try:
+				os.kill(int(pid_file.read_text(encoding='utf-8').strip()), 15)
+			except OSError:
+				pass
+
+	config = yaml.safe_load((runner_temp / 'checkin-proxy' / 'config.yaml').read_text(encoding='utf-8'))
+	return config, github_env.read_text(encoding='utf-8')
 
 
 def _conversion_script() -> str:
@@ -33,3 +101,41 @@ def test_socks_share_link_converts_to_mihomo_node():
 	assert '    port: 9527' in lines
 	assert '    username: "user"' in lines
 	assert '    password: "password"' in lines
+
+
+def test_setup_merges_two_subscriptions_into_checkin_group(tmp_path):
+	config, github_env = _run_setup_with_stub_tools(
+		tmp_path,
+		{
+			'PROXY_SUBSCRIPTION_URL': 'https://example.com/sub1?token=a&b=1',
+			'PROXY_SUBSCRIPTION_URL_2': 'https://example.com/sub2?token=c&d=2',
+		},
+	)
+
+	assert list(config['proxy-providers']) == ['subscription', 'subscription_2']
+	assert config['proxy-providers']['subscription']['url'] == 'https://example.com/sub1?token=a&b=1'
+	assert config['proxy-providers']['subscription']['proxy'] == 'DIRECT'
+	assert config['proxy-providers']['subscription_2']['url'] == 'https://example.com/sub2?token=c&d=2'
+	assert config['proxy-providers']['subscription_2']['proxy'] == 'DIRECT'
+	assert config['proxy-providers']['subscription_2']['path'] == './subscription_2.yaml'
+	assert '丨V6' in config['proxy-providers']['subscription_2']['exclude-filter']
+	assert config['proxy-groups'] == [{'name': 'CHECKIN', 'type': 'select', 'use': ['subscription', 'subscription_2']}]
+	assert 'CHECKIN_PROXY_URL=http://127.0.0.1:7890' in github_env
+
+
+def test_setup_supports_single_or_second_subscription_and_node_fallback(tmp_path):
+	sub2_only, _ = _run_setup_with_stub_tools(
+		tmp_path / 'sub2_only',
+		{'PROXY_SUBSCRIPTION_URL_2': 'https://example.com/sub2?token=only'},
+	)
+	assert list(sub2_only['proxy-providers']) == ['subscription_2']
+	assert sub2_only['proxy-groups'] == [{'name': 'CHECKIN', 'type': 'select', 'use': ['subscription_2']}]
+
+	auth = base64.urlsafe_b64encode(b'user:password').decode().rstrip('=')
+	nodes_only, _ = _run_setup_with_stub_tools(
+		tmp_path / 'nodes_only',
+		{'PROXY_NODES': f'socks://{auth}@proxy.example:9527#jiakuan'},
+	)
+	assert list(nodes_only['proxy-providers']) == ['subscription']
+	assert nodes_only['proxy-providers']['subscription']['type'] == 'file'
+	assert nodes_only['proxy-groups'] == [{'name': 'CHECKIN', 'type': 'select', 'use': ['subscription']}]
