@@ -9,7 +9,10 @@ from checkin import check_in_account, run_bearer_check_in
 from utils.config import AccountConfig, AppConfig, _account_env_names, load_accounts_config
 
 
-@pytest.mark.parametrize(('slot', 'name'), [(130, 'MTNAPI-1125'), (131, 'MTNAPI-5237'), (149, 'MTNAPI-8746')])
+@pytest.mark.parametrize(
+	('slot', 'name'),
+	[(130, 'MTNAPI-1125'), (131, 'MTNAPI-5237'), (149, 'MTNAPI-8746'), (161, 'MTNAPI-3069')],
+)
 @pytest.mark.parametrize('claimed', [True, False])
 def test_mtnapi_account_checkin(monkeypatch, claimed, slot, name):
 	for env_name in _account_env_names():
@@ -24,7 +27,7 @@ def test_mtnapi_account_checkin(monkeypatch, claimed, slot, name):
 				{
 					'name': name,
 					'provider': 'mtnapi',
-					'http_only': slot == 149,
+					'http_only': slot in {149, 161},
 					'access_token': 'test-access',
 					'refresh_token': 'test-refresh',
 				}
@@ -34,7 +37,7 @@ def test_mtnapi_account_checkin(monkeypatch, claimed, slot, name):
 	(account,) = load_accounts_config()
 	assert account.name == name
 	assert account.api_user is None
-	assert account.http_only == (slot == 149)
+	assert account.http_only == (slot in {149, 161})
 	assert account.refresh_token == 'test-refresh'
 	provider = AppConfig.load_from_env().providers[account.provider]
 	assert provider.domain == 'https://mtnapi.com'
