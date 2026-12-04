@@ -95,37 +95,38 @@ def test_91token_http_only_account_is_wired_into_workflow(monkeypatch, slot, suf
 	assert accounts[0].http_only is True
 
 
-def test_91token_1128_account_with_inline_login_is_wired_into_workflow(monkeypatch):
+@pytest.mark.parametrize(('slot', 'suffix', 'uid'), [(159, '1128', '5289'), (160, '1129', '5291')])
+def test_91token_inline_login_account_is_wired_into_workflow(monkeypatch, slot, suffix, uid):
 	for name in tuple(checkin.os.environ):
 		if name in ('ANYROUTER_ACCOUNTS', 'EXTRA_ACCOUNTS', 'CHECKIN_DISABLED_PROVIDERS') or name.startswith(
 			'EXTRA_ACCOUNTS_'
 		):
 			monkeypatch.delenv(name)
 	monkeypatch.setenv(
-		'EXTRA_ACCOUNTS_159',
+		f'EXTRA_ACCOUNTS_{slot}',
 		json.dumps(
 			[
 				{
-					'name': '91Token-1128',
+					'name': f'91Token-{suffix}',
 					'provider': '91token',
-					'api_user': '5289',
-					'username': 'thy1128',
-					'password': 'test-password-1128',
+					'api_user': uid,
+					'username': f'thy{suffix}',
+					'password': f'test-password-{suffix}',
 				}
 			]
 		),
 	)
 
 	workflow = Path('.github/workflows/checkin.yml').read_text(encoding='utf-8')
-	assert 'EXTRA_ACCOUNTS_159: ${{ secrets.EXTRA_ACCOUNTS_159 }}' in workflow
+	assert f'EXTRA_ACCOUNTS_{slot}: ${{{{ secrets.EXTRA_ACCOUNTS_{slot} }}}}' in workflow
 	accounts = load_accounts_config()
 	assert accounts is not None
 	assert len(accounts) == 1
-	assert accounts[0].name == '91Token-1128'
+	assert accounts[0].name == f'91Token-{suffix}'
 	assert accounts[0].provider == '91token'
-	assert accounts[0].api_user == '5289'
-	assert accounts[0].get_login_identifier() == 'thy1128'
-	assert accounts[0].password == 'test-password-1128'
+	assert accounts[0].api_user == uid
+	assert accounts[0].get_login_identifier() == f'thy{suffix}'
+	assert accounts[0].password == f'test-password-{suffix}'
 
 
 @pytest.mark.parametrize('value', ['true', 'false', 1])
