@@ -18,6 +18,7 @@ from utils.config import AccountConfig, AppConfig, _account_env_names, load_acco
 		(161, 'MTNAPI-3069'),
 		(162, 'MTNAPI-9308'),
 		(163, 'MTNAPI-wechat'),
+		(164, 'MTNAPI-wechat1'),
 	],
 )
 @pytest.mark.parametrize('claimed', [True, False])
@@ -34,7 +35,7 @@ def test_mtnapi_account_checkin(monkeypatch, claimed, slot, name):
 				{
 					'name': name,
 					'provider': 'mtnapi',
-					'http_only': slot in {149, 161, 162, 163},
+					'http_only': slot in {149, 161, 162, 163, 164},
 					'access_token': 'test-access',
 					'refresh_token': 'test-refresh',
 				}
@@ -44,7 +45,7 @@ def test_mtnapi_account_checkin(monkeypatch, claimed, slot, name):
 	(account,) = load_accounts_config()
 	assert account.name == name
 	assert account.api_user is None
-	assert account.http_only == (slot in {149, 161, 162, 163})
+	assert account.http_only == (slot in {149, 161, 162, 163, 164})
 	assert account.refresh_token == 'test-refresh'
 	provider = AppConfig.load_from_env().providers[account.provider]
 	assert provider.domain == 'https://mtnapi.com'
