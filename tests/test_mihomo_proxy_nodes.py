@@ -139,3 +139,95 @@ def test_setup_supports_single_or_second_subscription_and_node_fallback(tmp_path
 	assert list(nodes_only['proxy-providers']) == ['subscription']
 	assert nodes_only['proxy-providers']['subscription']['type'] == 'file'
 	assert nodes_only['proxy-groups'] == [{'name': 'CHECKIN', 'type': 'select', 'use': ['subscription']}]
+
+
+def test_setup_switches_to_healthy_node_when_default_node_is_dead(tmp_path):
+	bin_dir = tmp_path / 'bin'
+	bin_dir.mkdir(parents=True)
+	state_file = tmp_path / 'selected_node'
+	state_file.write_text('Fast-B1-1', encoding='utf-8')
+
+	curl_stub = bin_dir / 'curl'
+	curl_stub.write_text(
+		f'#!/usr/bin/env bash\n'
+		f'STATE="{state_file}"\n'
+		'out=""\n'
+		'data=""\n'
+		'proxy=""\n'
+		'url=""\n'
+		'while [[ $# -gt 0 ]]; do\n'
+		'  case "$1" in\n'
+		'    -o) out="$2"; shift 2 ;;\n'
+		'    -d) data="$2"; shift 2 ;;\n'
+		'    -x) proxy="$2"; shift 2 ;;\n'
+		'    -X|-H|--max-time|--retry|--retry-delay) shift 2 ;;\n'
+		'    -*) shift ;;\n'
+		'    *) url="$1"; shift ;;\n'
+		'  esac\n'
+		'done\n'
+		'if [[ -n "$out" && "$url" == *mihomo-linux-amd64* ]]; then\n'
+		'  : > "$out"\n'
+		'  exit 0\n'
+		'fi\n'
+		'if [[ "$url" == */providers/proxies ]]; then\n'
+		'  printf \'%s\' \'{"providers":{"subscription":{"proxies":[{"name":"Fast-B1-1"}]},"subscription_2":{"proxies":[{"name":"Sub2-SG-1"}]}}}\'\n'
+		'  exit 0\n'
+		'fi\n'
+		'if [[ "$url" == */group/CHECKIN/delay* ]]; then\n'
+		'  printf \'%s\' \'{"Sub2-SG-1":180,"Fast-B1-2":320}\'\n'
+		'  exit 0\n'
+		'fi\n'
+		'if [[ "$url" == */proxies/CHECKIN && -n "$data" ]]; then\n'
+		'  python3 -c \'import json, sys; print(json.loads(sys.argv[1])["name"])\' "$data" > "$STATE"\n'
+		'  exit 0\n'
+		'fi\n'
+		'if [[ -n "$proxy" ]]; then\n'
+		'  current="$(cat "$STATE")"\n'
+		'  [[ "$current" == "Sub2-SG-1" ]] && exit 0\n'
+		'  exit 22\n'
+		'fi\n'
+		'exit 0\n',
+		encoding='utf-8',
+	)
+	curl_stub.chmod(0o755)
+
+	gunzip_stub = bin_dir / 'gunzip'
+	gunzip_stub.write_text(
+		'#!/usr/bin/env bash\n'
+		'target="${@: -1}"\n'
+		'bin="${target%.gz}"\n'
+		'cat <<\'MIHOMO\' > "$bin"\n'
+		'#!/usr/bin/env bash\n'
+		'sleep 10\n'
+		'MIHOMO\n'
+		'rm -f "$target"\n',
+		encoding='utf-8',
+	)
+	gunzip_stub.chmod(0o755)
+
+	runner_temp = tmp_path / 'runner_temp'
+	runner_temp.mkdir()
+	github_env = tmp_path / 'github_env'
+	github_env.write_text('', encoding='utf-8')
+	env = {
+		'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+		'RUNNER_TEMP': str(runner_temp),
+		'GITHUB_ENV': str(github_env),
+		'PROXY_SUBSCRIPTION_URL': 'https://example.com/sub1',
+		'PROXY_SUBSCRIPTION_URL_2': 'https://example.com/sub2',
+		'PROXY_REQUIRED': 'true',
+	}
+	try:
+		result = subprocess.run(['bash', str(SETUP_SCRIPT)], env=env, check=True, capture_output=True, text=True)
+	finally:
+		pid_file = runner_temp / 'checkin-proxy' / 'mihomo.pid'
+		if pid_file.exists():
+			try:
+				os.kill(int(pid_file.read_text(encoding='utf-8').strip()), 15)
+			except OSError:
+				pass
+
+	assert state_file.read_text(encoding='utf-8').strip() == 'Sub2-SG-1'
+	assert '[INFO] Proxy providers loaded: subscription=1, subscription_2=1' in result.stdout
+	assert '[INFO] Selected healthy proxy node: Sub2-SG-1' in result.stdout
+	assert 'CHECKIN_PROXY_URL=http://127.0.0.1:7890' in github_env.read_text(encoding='utf-8')

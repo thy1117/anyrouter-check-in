@@ -147,13 +147,21 @@ class ProxyNodeAllocator:
 
 
 def get_mihomo_nodes(group_name: str = 'CHECKIN', controller_port: int | None = None) -> list[str]:
-	"""从 Mihomo 运行时订阅组读取节点池。"""
+	"""从 Mihomo 运行时订阅组读取节点池，过滤健康检查已标记不可用的节点。"""
 	port = controller_port or int(os.getenv('PROXY_CONTROLLER_PORT', '9090'))
-	url = f'http://127.0.0.1:{port}/proxies/{urllib.parse.quote(group_name, safe="")}'
+	url = f'http://127.0.0.1:{port}/proxies'
 	try:
 		with urllib.request.urlopen(url, timeout=5) as resp:
 			data = json.loads(resp.read().decode('utf-8'))
-		return [item for item in data.get('all', []) if item not in {'DIRECT', 'REJECT'}]
+		proxies = data.get('proxies', {}) if isinstance(data, dict) else {}
+		group = proxies.get(group_name, {}) if isinstance(proxies, dict) else {}
+		all_nodes = [item for item in group.get('all', []) if item not in {'DIRECT', 'REJECT'}]
+		alive_nodes = [
+			item
+			for item in all_nodes
+			if not isinstance(proxies.get(item), dict) or proxies[item].get('alive') is not False
+		]
+		return alive_nodes or all_nodes
 	except Exception as exc:
 		debug_print(f'[WARN] Query Mihomo node pool failed: {exc}')
 		return []

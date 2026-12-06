@@ -243,20 +243,21 @@ echo "[INFO] Starting mihomo on 127.0.0.1:${PROXY_PORT}..."
 nohup "${MIHOMO_BIN}" -d "${PROXY_DIR}" -f config.yaml > mihomo.log 2>&1 &
 echo $! > mihomo.pid
 
+switch_checkin_node() {
+	local node_name="$1"
+	local payload
+	payload="$(NODE_NAME="${node_name}" python3 -c 'import json, os; print(json.dumps({"name": os.environ["NODE_NAME"]}))')"
+	curl -fsS --max-time 5 -X PUT \
+		-H 'Content-Type: application/json' \
+		-d "${payload}" \
+		"http://127.0.0.1:${CONTROLLER_PORT}/proxies/CHECKIN" -o /dev/null 2>/dev/null
+}
+
 if [[ -n "${PROXY_NODE_NAME}" ]]; then
 	echo "[INFO] Pinning proxy group CHECKIN to node: ${PROXY_NODE_NAME}"
-	SELECT_PAYLOAD="$(PROXY_NODE_NAME="${PROXY_NODE_NAME}" python3 - <<'PY_SELECT'
-import json
-import os
-print(json.dumps({'name': os.environ['PROXY_NODE_NAME']}))
-PY_SELECT
-)"
 	SELECTED=false
 	for attempt in $(seq 1 30); do
-		if curl -fsS -X PUT \
-			-H 'Content-Type: application/json' \
-			-d "${SELECT_PAYLOAD}" \
-			"http://127.0.0.1:${CONTROLLER_PORT}/proxies/CHECKIN" -o /dev/null 2>/dev/null; then
+		if switch_checkin_node "${PROXY_NODE_NAME}"; then
 			SELECTED=true
 			break
 		fi
@@ -271,14 +272,86 @@ PY_SELECT
 	fi
 fi
 
+EXPECTED_PROVIDERS=""
+if [[ -n "${PROXY_SUBSCRIPTION_URL:-}" ]]; then
+	EXPECTED_PROVIDERS+=" subscription"
+fi
+if [[ -n "${PROXY_SUBSCRIPTION_URL_2:-}" ]]; then
+	EXPECTED_PROVIDERS+=" subscription_2"
+fi
+if [[ -n "${EXPECTED_PROVIDERS}" ]]; then
+	PROVIDERS_READY=false
+	LAST_PROVIDER_SUMMARY=""
+	for attempt in $(seq 1 15); do
+		if PROVIDERS_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${CONTROLLER_PORT}/providers/proxies" 2>/dev/null)"; then
+			if [[ -z "${PROVIDERS_JSON}" ]]; then
+				break
+			fi
+		else
+			sleep 1
+			continue
+		fi
+		PROVIDER_CHECK="$(EXPECTED="${EXPECTED_PROVIDERS}" python3 -c '
+import json, os, sys
+expected = os.environ["EXPECTED"].split()
+data = json.load(sys.stdin)
+providers = data.get("providers", {})
+counts = {name: len(providers.get(name, {}).get("proxies") or []) for name in expected}
+summary = ", ".join(f"{name}={counts[name]}" for name in expected)
+ready = all(counts[name] > 0 for name in expected)
+print(("1" if ready else "0") + "|" + summary)
+' <<<"${PROVIDERS_JSON}" 2>/dev/null || true)"
+		LAST_PROVIDER_SUMMARY="${PROVIDER_CHECK#*|}"
+		if [[ "${PROVIDER_CHECK}" == 1\|* ]]; then
+			PROVIDERS_READY=true
+			break
+		fi
+		sleep 1
+	done
+	if [[ -n "${LAST_PROVIDER_SUMMARY}" ]]; then
+		echo "[INFO] Proxy providers loaded: ${LAST_PROVIDER_SUMMARY}"
+		if [[ "${PROVIDERS_READY}" != "true" ]]; then
+			echo "[WARN] Not all subscription providers loaded within 15s (${LAST_PROVIDER_SUMMARY}); continuing with available nodes"
+		fi
+	fi
+fi
+
 PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
+ENCODED_TEST_URL="$(PROXY_TEST_URL="${PROXY_TEST_URL}" python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["PROXY_TEST_URL"], safe=""))')"
+DELAY_URL="http://127.0.0.1:${CONTROLLER_PORT}/group/CHECKIN/delay?url=${ENCODED_TEST_URL}&timeout=5000"
+MAX_ATTEMPTS=45
+if [[ -z "${PROXY_NODE_NAME}" ]]; then
+	MAX_ATTEMPTS=15
+fi
 READY=false
-for attempt in $(seq 1 45); do
-	if curl -fsS -x "${PROXY_URL}" --max-time 20 "${PROXY_TEST_URL}" -o /dev/null 2>/dev/null; then
+GROUP_TESTED=false
+for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+	if curl -fsS -x "${PROXY_URL}" --max-time 10 "${PROXY_TEST_URL}" -o /dev/null 2>/dev/null; then
 		READY=true
 		break
 	fi
-	echo "[INFO] Waiting for proxy health check (${attempt}/45)..."
+	if [[ -z "${PROXY_NODE_NAME}" ]]; then
+		DELAY_JSON="$(curl -fsS --max-time 15 "${DELAY_URL}" 2>/dev/null || true)"
+		if [[ -n "${DELAY_JSON}" ]]; then
+			GROUP_TESTED=true
+			while IFS= read -r candidate; do
+				[[ -z "${candidate}" ]] && continue
+				if switch_checkin_node "${candidate}" && curl -fsS -x "${PROXY_URL}" --max-time 10 "${PROXY_TEST_URL}" -o /dev/null 2>/dev/null; then
+					echo "[INFO] Selected healthy proxy node: ${candidate}"
+					READY=true
+					break 2
+				fi
+			done < <(python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+if isinstance(data, dict):
+    pairs = [(d, n) for n, d in data.items() if isinstance(d, (int, float)) and d > 0 and n not in {"DIRECT", "REJECT"}]
+    for _, name in sorted(pairs)[:10]:
+        print(name)
+' <<<"${DELAY_JSON}" 2>/dev/null || true)
+		fi
+	fi
+	echo "[INFO] Waiting for proxy health check (${attempt}/${MAX_ATTEMPTS})..."
 	sleep 2
 done
 
@@ -294,22 +367,9 @@ if [[ "${READY}" != "true" ]]; then
 	exit 0
 fi
 
-if [[ -n "${PROXY_SUBSCRIPTION_URL_2:-}" ]]; then
-	SUB2_READY=false
-	for attempt in $(seq 1 10); do
-		PROVIDERS_JSON="$(curl -fsS "http://127.0.0.1:${CONTROLLER_PORT}/providers/proxies" 2>/dev/null || true)"
-		if [[ -z "${PROVIDERS_JSON}" ]]; then
-			break
-		fi
-		if python3 -c 'import json, sys; data = json.load(sys.stdin); sys.exit(0 if data.get("providers", {}).get("subscription_2", {}).get("proxies") else 1)' <<<"${PROVIDERS_JSON}" 2>/dev/null; then
-			SUB2_READY=true
-			break
-		fi
-		sleep 1
-	done
-	if [[ "${SUB2_READY}" != "true" && -n "${PROVIDERS_JSON:-}" ]]; then
-		echo "[WARN] Second subscription provider did not finish loading within 10s; continuing with available nodes"
-	fi
+if [[ -z "${PROXY_NODE_NAME}" && "${GROUP_TESTED}" != "true" ]]; then
+	# Warm up Mihomo alive status across all nodes so get_mihomo_nodes() filters out dead nodes.
+	curl -fsS --max-time 10 "${DELAY_URL}" -o /dev/null 2>/dev/null || true
 fi
 
 echo "[SUCCESS] Proxy is ready: ${PROXY_URL}"

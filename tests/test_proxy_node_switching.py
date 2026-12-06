@@ -9,6 +9,7 @@ from utils.proxy import (
 	ProxyNodeSwitchError,
 	active_proxy_node,
 	get_current_mihomo_node,
+	get_mihomo_nodes,
 	switch_mihomo_node,
 )
 
@@ -135,3 +136,31 @@ def test_active_proxy_node_fails_closed_when_switch_fails():
 		with pytest.raises(ProxyNodeSwitchError, match='Failed to switch proxy node'):
 			with active_proxy_node('家宽'):
 				pytest.fail('签到 must not run after a proxy-node switch failure')
+
+
+def test_get_mihomo_nodes_filters_dead_nodes_and_falls_back_when_all_dead():
+	payload = {
+		'proxies': {
+			'CHECKIN': {'all': ['Fast-B1-1', 'Fast-B1-2', 'Sub2-SG-1', 'DIRECT', 'REJECT']},
+			'Fast-B1-1': {'alive': False},
+			'Fast-B1-2': {'alive': True},
+			'Sub2-SG-1': {},
+		}
+	}
+	fake_response = MagicMock()
+	fake_response.read.return_value = json.dumps(payload).encode('utf-8')
+	fake_response.__enter__.return_value = fake_response
+
+	with patch('urllib.request.urlopen', return_value=fake_response):
+		assert get_mihomo_nodes(controller_port=9090) == ['Fast-B1-2', 'Sub2-SG-1']
+
+	all_dead = {
+		'proxies': {
+			'CHECKIN': {'all': ['Fast-B1-1', 'Fast-B1-2']},
+			'Fast-B1-1': {'alive': False},
+			'Fast-B1-2': {'alive': False},
+		}
+	}
+	fake_response.read.return_value = json.dumps(all_dead).encode('utf-8')
+	with patch('urllib.request.urlopen', return_value=fake_response):
+		assert get_mihomo_nodes(controller_port=9090) == ['Fast-B1-1', 'Fast-B1-2']
