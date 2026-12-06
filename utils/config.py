@@ -211,7 +211,7 @@ class AppConfig:
 			),
 			'livelove': ProviderConfig(
 				name='livelove',
-				domain='https://livelove.dev',
+				domain='https://arcabox.org',
 				api_style='sub2api',
 				sign_in_path='/api/v1/user/checkin',
 				check_in_status_path='/api/v1/user/checkin',
