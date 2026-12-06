@@ -7,7 +7,6 @@ import pytest
 
 from checkin import run_bearer_check_in
 from utils.config import AccountConfig, AppConfig, _account_env_names, load_accounts_config
-from utils.xiaobai_token_state import XiaobaiTokenState
 
 ACCESS = 'fixture-' + 'access'
 REFRESH = 'fixture-' + 'refresh'
@@ -162,19 +161,6 @@ def test_livelove_slot_and_regular_workflow_mapping(monkeypatch):
 	assert accounts[1].access_token == ACCESS and accounts[1].refresh_token == REFRESH
 	assert accounts[1].password is None
 	root = Path(__file__).resolve().parents[1]
-	workflow = (root / '.github/workflows/checkin.yml').read_text()
-	regular_job = workflow.split('\n  checkin:\n', 1)[1].split('\n  gorouter-status:', 1)[0]
-	assert 'EXTRA_ACCOUNTS_129: ${{ secrets.EXTRA_ACCOUNTS_129 }}' in regular_job
-	assert workflow.count('EXTRA_ACCOUNTS_129:') == 1
-
-
-def test_livelove_migrated_domain_preserves_legacy_token_state_scope(livelove_provider):
-	from cryptography.fernet import Fernet
-
-	assert livelove_provider.domain == 'https://arcabox.org'
-	account = AccountConfig(
-		cookies=None, name='LiveLove-112581647', provider='livelove', access_token=ACCESS, refresh_token=REFRESH
-	)
-	state = XiaobaiTokenState(account, livelove_provider.domain, Fernet.generate_key().decode(), 'tok', 'owner/repo')
-	legacy = XiaobaiTokenState(account, 'https://livelove.dev', Fernet.generate_key().decode(), 'tok', 'owner/repo')
-	assert state.scope == legacy.scope == '9ac5317ab1e7ff8ea99af168633f24cf4e784a5c4ada8166fbcce4af039c31e2'
+	workflow = (root / '.github/workflows/checkin.yml').read_text(encoding='utf-8')
+	assert 'EXTRA_ACCOUNTS_129:' not in workflow
+	assert 'secrets.EXTRA_ACCOUNTS_129' not in workflow

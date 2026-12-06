@@ -83,15 +83,10 @@ def test_runtoken_configuration_and_account_slots(monkeypatch):
 		('runtoken', '5176'),
 		('runtoken', '5215'),
 	]
-	workflow = Path('.github/workflows/checkin.yml').read_text().split('\n  gorouter-status:', 1)[0]
-	assert workflow.count('EXTRA_ACCOUNTS_150: ${{ secrets.EXTRA_ACCOUNTS_150 }}') == 1
-	assert workflow.count('EXTRA_ACCOUNTS_151: ${{ secrets.EXTRA_ACCOUNTS_151 }}') == 1
-	assert workflow.count('EXTRA_ACCOUNTS_152: ${{ secrets.EXTRA_ACCOUNTS_152 }}') == 1
-	assert workflow.count('EXTRA_ACCOUNTS_153: ${{ secrets.EXTRA_ACCOUNTS_153 }}') == 1
-	assert workflow.count('EXTRA_ACCOUNTS_154: ${{ secrets.EXTRA_ACCOUNTS_154 }}') == 1
-	assert workflow.count('EXTRA_ACCOUNTS_155: ${{ secrets.EXTRA_ACCOUNTS_155 }}') == 1
-	assert workflow.count('EXTRA_ACCOUNTS_156: ${{ secrets.EXTRA_ACCOUNTS_156 }}') == 1
-	assert workflow.count('EXTRA_ACCOUNTS_157: ${{ secrets.EXTRA_ACCOUNTS_157 }}') == 1
+	workflow = Path('.github/workflows/checkin.yml').read_text(encoding='utf-8')
+	for slot in range(150, 158):
+		assert f'EXTRA_ACCOUNTS_{slot}:' not in workflow
+		assert f'secrets.EXTRA_ACCOUNTS_{slot}' not in workflow
 
 
 @pytest.mark.parametrize('checked', [False, True])

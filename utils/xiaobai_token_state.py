@@ -21,9 +21,6 @@ from cryptography.fernet import Fernet, InvalidToken
 # separate branch. Migration must preserve the existing ciphertext unchanged.
 STATE_BRANCH = 'main'
 RECOVERY_DIR = Path('.xiaobai-token-recovery')
-LEGACY_STATE_DOMAINS = {
-	('livelove', 'https://arcabox.org'): 'https://livelove.dev',
-}
 
 
 class TokenStateError(RuntimeError):
@@ -48,9 +45,7 @@ class XiaobaiTokenState:
 			raise TokenStateError('XIAOBAI_TOKEN_STATE_KEY is not a valid Fernet key') from None
 		seed_tokens = [account.access_token or '', account.refresh_token or '']
 		self.seed = hashlib.sha256(json.dumps(seed_tokens).encode()).hexdigest()
-		normalized_domain = domain.rstrip('/')
-		state_domain = LEGACY_STATE_DOMAINS.get((account.provider, normalized_domain), normalized_domain)
-		identity = [state_domain, account.provider, account.name or account.email or self.seed]
+		identity = [domain.rstrip('/'), account.provider, account.name or account.email or self.seed]
 		self.scope = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 		self.path = f'/repos/{repository}/contents/xiaobai/{self.scope}.fernet'
 		self.bootstrap: tuple[str, str] = (seed_tokens[0], seed_tokens[1])

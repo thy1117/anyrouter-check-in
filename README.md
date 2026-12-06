@@ -283,9 +283,7 @@ MTN API（`https://mtnapi.com/checkin`）使用 Sub2API Bearer 认证。`MTNAPI-
 
 ### LiveLove 签到
 
-LiveLove 已内置，`LiveLove-112581647` 使用仓库级 Secret `EXTRA_ACCOUNTS_129`，随普通签到任务运行。账号配置为 `provider: "livelove"`、`access_token` 和 `refresh_token`，不保存登录密码。读取 `/api/v1/user/checkin` 的 `checked_in` 状态后再决定是否提交，已签到时不重复 POST。
-
-令牌刷新复用现有 `XIAOBAI_TOKEN_STATE_KEY` 和 `main` 加密存储；未配置持久化存储时拒绝轮换 refresh token。
+`LiveLove-112581647` 已从自动签到中移除；对应的仓库级 Secret `EXTRA_ACCOUNTS_129`、工作流加载引用和加密运行令牌记录一并删除。内置 `livelove` Provider 保留供以后复用，不影响其他站点。
 
 ### ChatflowsAI 签到
 
@@ -375,20 +373,7 @@ SuperQiyu（`https://www.superqiyu.org/profile`）使用 NewAPI 的个人访问�
 
 ### RunToken
 
-RunToken（`https://www.runtoken.ai/profile`）使用个人访问令牌，以下账号分别保存在独立的仓库级 Secret 中，随常规签到任务运行：
-
-| 账号 | 用户 ID | Secret |
-| --- | --- | --- |
-| RunToken-1117 | 4874 | `EXTRA_ACCOUNTS_150` |
-| RunToken-1118 | 4898 | `EXTRA_ACCOUNTS_151` |
-| RunToken-1119 | 4961 | `EXTRA_ACCOUNTS_152` |
-| RunToken-1120 | 5043 | `EXTRA_ACCOUNTS_153` |
-| RunToken-1121 | 5105 | `EXTRA_ACCOUNTS_154` |
-| RunToken-1122 | 5158 | `EXTRA_ACCOUNTS_155` |
-| RunToken-1123 | 5176 | `EXTRA_ACCOUNTS_156` |
-| RunToken-1125 | 5215 | `EXTRA_ACCOUNTS_157` |
-
-内置 `runtoken` Provider 复用 Turnstile 流程：先查今日状态，已签到则跳过；未签到时完成验证并提交一次，再读取服务端状态确认，不重复提交未确认的领奖请求。令牌不写入仓库。
+`RunToken-1117`–`RunToken-1123`、`RunToken-1125` 已从自动签到中移除；对应的仓库级 Secret `EXTRA_ACCOUNTS_150`–`EXTRA_ACCOUNTS_157` 和工作流加载引用一并删除。内置 `runtoken` Provider 保留供以后复用，不影响其他站点。
 
 ### Zero.cat
 
