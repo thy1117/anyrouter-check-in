@@ -291,6 +291,10 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 
 先读取 `/api/checkin/status` 的 `can_checkin`、`period_key` 和 `checked_in_at`；本轮已签到时不提交。可领取时向 `/api/checkin` POST 一次，再查询确认同一轮次已签到。提交超时或返回冲突也只读回查，不重复领奖；状态异常或跨轮次时不误报成功。页面按北京时间每天 12:00 重置。
 
+### 轻享AI 签到
+
+`轻享AI` 账号使用 `gogo` 配置，登录令牌和刷新令牌保存在 `production` 环境的 `EXTRA_ACCOUNTS_165` 中。脚本随常规任务运行，先查询今日状态，开放且未签到时提交一次，以官网回读的 `checked_in_today` 确认结果。[官网签到页](https://gogo.aiqingxiang.xyz/check-in)
+
 ### GuysCode 签到
 
 2026-11-17 已移除被封的 7 个 GuysCode 账号及其专用 Secret、工作流映射和加密运行令牌记录。Lunora 全部账号继续保留，包含 `Lunora-wechat1`。

@@ -1541,6 +1541,19 @@ def _chatflowsai_checkin_status(response) -> dict:
 	return data
 
 
+def _gogo_checked_in_today(response) -> bool:
+	try:
+		data = _rotation_response_data(response, 'Gogo check-in status')
+	except ValueError as exc:
+		raise TokenStateError(str(exc)) from exc
+	checked_in, enabled = data.get('checked_in_today'), data.get('enabled')
+	if not isinstance(checked_in, bool) or not isinstance(enabled, bool):
+		raise TokenStateError('Gogo returned an invalid daily check-in status')
+	if not enabled and not checked_in:
+		raise TokenStateError('Gogo daily check-in is disabled')
+	return checked_in
+
+
 def run_bearer_check_in(
 	account: AccountConfig,
 	account_name: str,
@@ -1565,7 +1578,7 @@ def run_bearer_check_in(
 			return False, None, attach_check_in_error(None, 'MTN HTTP-only mode requires the official API and tokens')
 		client_kwargs.update(follow_redirects=False, event_hooks={'response': [_require_mtnapi_json]})
 	else:
-		if provider_config.name != 'chatflowsai':
+		if provider_config.name not in ('chatflowsai', 'gogo'):
 			client_kwargs['auth'] = SafeLineAuth()
 		proxy_url = get_proxy_server(use_proxy=provider_config.use_proxy)
 		if proxy_url:
@@ -1699,7 +1712,19 @@ def run_bearer_check_in(
 					raise TokenStateError('LiveLove daily check-in is disabled; no submission attempted')
 
 			check_in_error: str | None = None
-			if exchange_only:
+			if provider_config.name == 'gogo':
+				if _gogo_checked_in_today(status_response):
+					print(f'[SUCCESS] {account_name}: Already checked in today')
+				else:
+					try:
+						client.post(check_in_url, headers=headers, timeout=30)
+					except httpx.RequestError:
+						print(f'[WARN] {account_name}: Submission outcome unknown, checking status')
+					if not _gogo_checked_in_today(client.get(status_url, headers=headers, timeout=30)):
+						raise TokenStateError('Gogo daily check-in was not confirmed by the server')
+					print(f'[SUCCESS] {account_name}: Daily check-in confirmed by server')
+				success = True
+			elif exchange_only:
 				print(f'[TEST] {account_name}: Exchange only; no check-in submitted')
 				success = True
 			elif status_response.status_code == 200 and (

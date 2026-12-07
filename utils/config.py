@@ -232,6 +232,18 @@ class AppConfig:
 				api_user_key='',
 				use_proxy=False,
 			),
+			'gogo': ProviderConfig(
+				name='gogo',
+				domain='https://gogo.aiqingxiang.xyz',
+				api_style='sub2api',
+				login_path='/check-in',
+				sign_in_path='/api/v1/check-in',
+				check_in_status_path='/api/v1/check-in/status',
+				user_info_path='/api/v1/auth/me',
+				auth_refresh_path='/api/v1/auth/refresh',
+				api_user_key='',
+				use_proxy=False,
+			),
 			'sidrune': ProviderConfig(
 				name='sidrune',
 				domain='https://sidrune.ai',
