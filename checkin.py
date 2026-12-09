@@ -1554,6 +1554,24 @@ def _gogo_checked_in_today(response) -> bool:
 	return checked_in
 
 
+def _apikeycasa_checked_in_today(response) -> bool:
+	try:
+		data = _rotation_response_data(response, 'APIKeyCasa check-in status')
+	except ValueError as exc:
+		raise TokenStateError(str(exc)) from exc
+	checked_in, reward = data.get('checked_in'), data.get('reward')
+	if (
+		type(checked_in) is not bool
+		or isinstance(reward, bool)
+		or not isinstance(reward, (int, float))
+		or not math.isfinite(reward)
+	):
+		raise TokenStateError('APIKeyCasa returned an invalid daily check-in status')
+	if not checked_in and reward <= 0:
+		raise TokenStateError('APIKeyCasa daily check-in is disabled')
+	return checked_in
+
+
 def run_bearer_check_in(
 	account: AccountConfig,
 	account_name: str,
@@ -1578,7 +1596,7 @@ def run_bearer_check_in(
 			return False, None, attach_check_in_error(None, 'MTN HTTP-only mode requires the official API and tokens')
 		client_kwargs.update(follow_redirects=False, event_hooks={'response': [_require_mtnapi_json]})
 	else:
-		if provider_config.name not in ('chatflowsai', 'gogo'):
+		if provider_config.name not in ('chatflowsai', 'gogo', 'apikeycasa'):
 			client_kwargs['auth'] = SafeLineAuth()
 		proxy_url = get_proxy_server(use_proxy=provider_config.use_proxy)
 		if proxy_url:
@@ -1712,16 +1730,19 @@ def run_bearer_check_in(
 					raise TokenStateError('LiveLove daily check-in is disabled; no submission attempted')
 
 			check_in_error: str | None = None
-			if provider_config.name == 'gogo':
-				if _gogo_checked_in_today(status_response):
+			if provider_config.name in ('gogo', 'apikeycasa'):
+				is_gogo = provider_config.name == 'gogo'
+				checked_in_today = _gogo_checked_in_today if is_gogo else _apikeycasa_checked_in_today
+				label = 'Gogo' if is_gogo else 'APIKeyCasa'
+				if checked_in_today(status_response):
 					print(f'[SUCCESS] {account_name}: Already checked in today')
 				else:
 					try:
 						client.post(check_in_url, headers=headers, timeout=30)
 					except httpx.RequestError:
 						print(f'[WARN] {account_name}: Submission outcome unknown, checking status')
-					if not _gogo_checked_in_today(client.get(status_url, headers=headers, timeout=30)):
-						raise TokenStateError('Gogo daily check-in was not confirmed by the server')
+					if not checked_in_today(client.get(status_url, headers=headers, timeout=30)):
+						raise TokenStateError(f'{label} daily check-in was not confirmed by the server')
 					print(f'[SUCCESS] {account_name}: Daily check-in confirmed by server')
 				success = True
 			elif exchange_only:

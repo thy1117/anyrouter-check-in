@@ -237,6 +237,7 @@ jobs:
         EXTRA_ACCOUNTS_163: ${{ secrets.EXTRA_ACCOUNTS_163 }}
         EXTRA_ACCOUNTS_164: ${{ secrets.EXTRA_ACCOUNTS_164 }}
         EXTRA_ACCOUNTS_165: ${{ secrets.EXTRA_ACCOUNTS_165 }}
+        EXTRA_ACCOUNTS_166: ${{ secrets.EXTRA_ACCOUNTS_166 }}
         CHECKIN_91TOKEN_LOGINS: ${{ secrets.CHECKIN_91TOKEN_LOGINS }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         EXTRA_PROVIDERS: ${{ secrets.EXTRA_PROVIDERS }}

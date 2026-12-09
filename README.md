@@ -295,6 +295,10 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 
 `轻享AI` 账号使用 `gogo` 配置，登录令牌和刷新令牌保存在 `production` 环境的 `EXTRA_ACCOUNTS_165` 中。脚本随常规任务运行，先查询今日状态，开放且未签到时提交一次，以官网回读的 `checked_in_today` 确认结果。[官网签到页](https://gogo.aiqingxiang.xyz/check-in)
 
+### 福利站（APIKeyCasa）签到
+
+`APIKeyCasa` 账号使用 `apikeycasa` 配置，登录邮箱与密码保存在 `production` 环境的 `EXTRA_ACCOUNTS_166` 中。脚本随常规任务运行，先通过 `/api/v1/auth/login` 获取 Bearer 令牌，再读取 `/api/v1/auth/me` 和 `/api/v1/redeem/checkin` 状态；开放（`reward > 0`）且未签到时向 `/api/v1/redeem/checkin` 提交一次，并以服务端回读的 `checked_in` 确认结果。[官网签到页](https://apikey.casa/redeem)
+
 ### GuysCode 签到
 
 2026-11-17 已移除被封的 7 个 GuysCode 账号及其专用 Secret、工作流映射和加密运行令牌记录。Lunora 全部账号继续保留，包含 `Lunora-wechat1`。
