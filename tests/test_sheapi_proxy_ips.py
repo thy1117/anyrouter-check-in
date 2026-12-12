@@ -75,6 +75,80 @@ def test_probe_uses_target_origin_and_rejects_unusable_exits(monkeypatch, failur
 		assert [request.url.path for request in requests] == ['/cdn-cgi/trace', '/api/status', '/cdn-cgi/trace']
 
 
+def test_probe_falls_back_to_external_ipv4_when_target_trace_returns_html(monkeypatch):
+	from utils import proxy
+
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setattr(proxy, 'active_proxy_node', lambda node: nullcontext())
+	monkeypatch.setattr(proxy, '_NON_TRACE_DOMAINS', set())
+	requests = []
+
+	def handler(request):
+		url = str(request.url)
+		requests.append(url)
+		if url == 'https://91token.com/cdn-cgi/trace':
+			return httpx.Response(200, html='<!doctype html><title>91Token工厂</title>')
+		if url == 'https://91token.com/api/status':
+			return httpx.Response(200, json={'success': True})
+		if url == 'https://checkip.amazonaws.com':
+			return httpx.Response(200, text='119.8.183.95\n')
+		raise AssertionError(f'Unexpected request: {url}')
+
+	client_cls = httpx.Client
+	monkeypatch.setattr(proxy.httpx, 'Client', lambda **kwargs: client_cls(transport=httpx.MockTransport(handler)))
+
+	assert proxy.probe_proxy_ip('node-a', 'https://91token.com') == '119.8.183.95'
+	assert proxy.probe_proxy_ip('node-b', 'https://91token.com') == '119.8.183.95'
+	assert requests == [
+		'https://91token.com/cdn-cgi/trace',
+		'https://checkip.amazonaws.com',
+		'https://91token.com/api/status',
+		'https://checkip.amazonaws.com',
+		'https://checkip.amazonaws.com',
+		'https://91token.com/api/status',
+		'https://checkip.amazonaws.com',
+	]
+
+
+def test_probe_fallback_uses_secondary_ipv4_echo_and_rejects_non_ipv4_or_drift(monkeypatch):
+	from utils import proxy
+
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setattr(proxy, 'active_proxy_node', lambda node: nullcontext())
+	monkeypatch.setattr(proxy, '_NON_TRACE_DOMAINS', set())
+	calls = []
+
+	def secondary_handler(request):
+		url = str(request.url)
+		calls.append(url)
+		if url == 'https://91token.com/cdn-cgi/trace':
+			return httpx.Response(200, html='<!doctype html>')
+		if url == 'https://checkip.amazonaws.com':
+			return httpx.Response(503, text='error')
+		if url == 'https://1.1.1.1/cdn-cgi/trace':
+			return httpx.Response(200, text='fl=1\nip=149.118.63.172\n')
+		if url == 'https://91token.com/api/status':
+			return httpx.Response(200, json={'success': True})
+		raise AssertionError(f'Unexpected request: {url}')
+
+	client_cls = httpx.Client
+	monkeypatch.setattr(
+		proxy.httpx, 'Client', lambda **kwargs: client_cls(transport=httpx.MockTransport(secondary_handler))
+	)
+	assert proxy.probe_proxy_ip('node-a', 'https://91token.com') == '149.118.63.172'
+	assert calls[-1] == 'https://1.1.1.1/cdn-cgi/trace'
+
+	def ipv6_handler(request):
+		url = str(request.url)
+		if url == 'https://91token.com/api/status':
+			return httpx.Response(200, json={'success': True})
+		return httpx.Response(200, text='2001:b030:810c::9\n')
+
+	monkeypatch.setattr(proxy.httpx, 'Client', lambda **kwargs: client_cls(transport=httpx.MockTransport(ipv6_handler)))
+	with pytest.raises(ProxyNodeSwitchError):
+		proxy.probe_proxy_ip('node-b', 'https://91token.com')
+
+
 def test_sheapi_cannot_fall_back_to_unverified_default_or_direct_proxy(monkeypatch):
 	from checkin import resolve_account_proxy_node
 	from utils.config import AccountConfig, AppConfig

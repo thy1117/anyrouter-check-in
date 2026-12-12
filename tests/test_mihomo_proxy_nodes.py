@@ -76,7 +76,7 @@ def _run_setup_with_stub_tools(tmp_path: Path, extra_env: dict[str, str]) -> tup
 
 def _conversion_script() -> str:
 	text = SCRIPT.read_text(encoding='utf-8')
-	start_marker = 'PROXY_NODES="${PROXY_NODES}" python3 - > subscription.yaml <<\'PY\'\n'
+	start_marker = 'PROXY_NODES="${PROXY_NODES}" python3 - > "${CUSTOM_NODES_FILE}" <<\'PY\'\n'
 	start = text.index(start_marker) + len(start_marker)
 	end = text.index('\nPY\n', start)
 	return text[start:end]
@@ -101,6 +101,57 @@ def test_socks_share_link_converts_to_mihomo_node():
 	assert '    port: 9527' in lines
 	assert '    username: "user"' in lines
 	assert '    password: "password"' in lines
+
+
+def test_vless_mlkem_and_hysteria2_share_links_convert_to_mihomo_nodes():
+	links = '\n'.join(
+		[
+			(
+				'vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443'
+				'?encryption=mlkem768x25519plus.native.0rtt.sample&flow=xtls-rprx-vision'
+				'&security=reality&sni=apple.com&fp=chrome&pbk=pub123&sid=5f8c6b10&type=tcp#google-tw'
+			),
+			(
+				'vless://22222222-2222-2222-2222-222222222222@example.net:443'
+				'?encryption=none&flow=xtls-rprx-vision&security=reality&sni=apple.com'
+				'&fp=chrome&pbk=pub456&sid=af8b2f50&type=tcp#Huawei-SG'
+			),
+			(
+				'hysteria2://secret-pass@203.0.113.20:8443'
+				'?sni=www.bing.com&insecure=1&pinSHA256=abcdef1234&mport=20000-25000#google-us'
+			),
+		]
+	)
+	result = subprocess.run(
+		['python3', '-'],
+		input=_conversion_script(),
+		text=True,
+		capture_output=True,
+		env=os.environ | {'PROXY_NODES': links},
+		check=True,
+	)
+	parsed = yaml.safe_load(result.stdout)
+	by_name = {node['name']: node for node in parsed['proxies']}
+
+	assert by_name['google-tw']['encryption'] == 'mlkem768x25519plus.native.0rtt.sample'
+	assert by_name['google-tw']['reality-opts'] == {
+		'public-key': 'pub123',
+		'short-id': '5f8c6b10',
+		'support-x25519mlkem768': True,
+	}
+	assert 'encryption' not in by_name['Huawei-SG']
+	assert by_name['Huawei-SG']['reality-opts'] == {'public-key': 'pub456', 'short-id': 'af8b2f50'}
+	assert by_name['google-us'] == {
+		'name': 'google-us',
+		'type': 'hysteria2',
+		'server': '203.0.113.20',
+		'port': 8443,
+		'password': 'secret-pass',
+		'ports': '20000-25000',
+		'sni': 'www.bing.com',
+		'skip-cert-verify': True,
+		'fingerprint': 'abcdef1234',
+	}
 
 
 def test_setup_merges_two_subscriptions_into_checkin_group(tmp_path):
@@ -139,6 +190,21 @@ def test_setup_supports_single_or_second_subscription_and_node_fallback(tmp_path
 	assert list(nodes_only['proxy-providers']) == ['subscription']
 	assert nodes_only['proxy-providers']['subscription']['type'] == 'file'
 	assert nodes_only['proxy-groups'] == [{'name': 'CHECKIN', 'type': 'select', 'use': ['subscription']}]
+
+	merged, _ = _run_setup_with_stub_tools(
+		tmp_path / 'merged',
+		{
+			'PROXY_SUBSCRIPTION_URL': 'https://example.com/sub1',
+			'PROXY_SUBSCRIPTION_URL_2': 'https://example.com/sub2',
+			'PROXY_NODES': f'socks://{auth}@proxy.example:9527#jiakuan',
+		},
+	)
+	assert list(merged['proxy-providers']) == ['subscription', 'subscription_2', 'custom_nodes']
+	assert merged['proxy-providers']['custom_nodes']['type'] == 'file'
+	assert merged['proxy-providers']['custom_nodes']['path'] == './custom_nodes.yaml'
+	assert merged['proxy-groups'] == [
+		{'name': 'CHECKIN', 'type': 'select', 'use': ['subscription', 'subscription_2', 'custom_nodes']}
+	]
 
 
 def test_setup_switches_to_healthy_node_when_default_node_is_dead(tmp_path):

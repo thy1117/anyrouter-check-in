@@ -3,7 +3,7 @@
 # 环境变量:
 #   PROXY_SUBSCRIPTION_URL    Clash/Mihomo 订阅链接
 #   PROXY_SUBSCRIPTION_URL_2  可选；第二个 Clash/Mihomo 订阅链接，与主订阅合并进 CHECKIN 节点池
-#   PROXY_NODES               换行分隔的 vless://、vmess:// 或 socks:// 节点（私有 Secret）
+#   PROXY_NODES               换行分隔的 vless://、vmess://、socks:// 或 hysteria2:// 节点（私有 Secret，可与订阅合并）
 #   PROXY_TEST_URL          探测目标，默认 https://www.google.com/generate_204
 #   PROXY_REQUIRED          true 时探测失败则退出 1
 #   PROXY_PORT              本地 mixed-port，默认 7890
@@ -76,9 +76,19 @@ if [[ -n "${PROXY_SUBSCRIPTION_URL:-}" || -n "${PROXY_SUBSCRIPTION_URL_2:-}" ]];
 		echo "[INFO] Using second remote Mihomo subscription provider"
 		append_subscription_provider "subscription_2" "${PROXY_SUBSCRIPTION_URL_2}" "./subscription_2.yaml"
 	fi
-elif [[ -n "${PROXY_NODES:-}" ]]; then
+fi
+
+CUSTOM_NODES_PROVIDER=""
+if [[ -n "${PROXY_NODES:-}" ]]; then
+	if [[ -n "${PROXY_SUBSCRIPTION_URL:-}" || -n "${PROXY_SUBSCRIPTION_URL_2:-}" ]]; then
+		CUSTOM_NODES_PROVIDER="custom_nodes"
+		CUSTOM_NODES_FILE="./custom_nodes.yaml"
+	else
+		CUSTOM_NODES_PROVIDER="subscription"
+		CUSTOM_NODES_FILE="./subscription.yaml"
+	fi
 	echo "[INFO] Converting private proxy nodes to a local Mihomo provider..."
-	PROXY_NODES="${PROXY_NODES}" python3 - > subscription.yaml <<'PY'
+	PROXY_NODES="${PROXY_NODES}" python3 - > "${CUSTOM_NODES_FILE}" <<'PY'
 import base64
 import json
 import os
@@ -109,6 +119,9 @@ def vless_node(url, index):
 		'network': query.get('type', ['tcp'])[0],
 		'tls': query.get('security', [''])[0] in {'tls', 'reality'},
 	}
+	encryption = query.get('encryption', [''])[0]
+	if encryption and encryption != 'none':
+		node['encryption'] = encryption
 	if query.get('flow', [''])[0]:
 		node['flow'] = query['flow'][0]
 	if query.get('sni', [''])[0]:
@@ -116,10 +129,43 @@ def vless_node(url, index):
 	if query.get('fp', [''])[0]:
 		node['client-fingerprint'] = query['fp'][0]
 	if query.get('security', [''])[0] == 'reality':
-		node['reality-opts'] = {
+		reality_opts = {
 			'public-key': query.get('pbk', [''])[0],
 			'short-id': query.get('sid', [''])[0],
 		}
+		if encryption.startswith('mlkem768'):
+			reality_opts['support-x25519mlkem768'] = True
+		node['reality-opts'] = reality_opts
+	return node
+
+
+def hysteria2_node(url, index):
+	parsed = urlparse(url)
+	query = parse_qs(parsed.query)
+	name = unquote(parsed.fragment) or f'hysteria2-{index}'
+	password = unquote(parsed.username or '')
+	if not parsed.hostname or not password:
+		raise SystemExit(f'invalid Hysteria2 endpoint at line {index}')
+	node = {
+		'name': name,
+		'type': 'hysteria2',
+		'server': parsed.hostname,
+		'port': parsed.port or 443,
+		'password': password,
+	}
+	if query.get('mport', [''])[0]:
+		node['ports'] = query['mport'][0]
+	if query.get('sni', [''])[0]:
+		node['sni'] = query['sni'][0]
+	if query.get('insecure', [''])[0].lower() in {'1', 'true'}:
+		node['skip-cert-verify'] = True
+	pin = query.get('pinSHA256', [''])[0] or query.get('pinsha256', [''])[0]
+	if pin:
+		node['fingerprint'] = pin
+	if query.get('obfs', [''])[0]:
+		node['obfs'] = query['obfs'][0]
+	if query.get('obfs-password', [''])[0]:
+		node['obfs-password'] = query['obfs-password'][0]
 	return node
 
 
@@ -183,6 +229,8 @@ for index, raw in enumerate(os.environ['PROXY_NODES'].splitlines(), 1):
 		nodes.append(vmess_node(raw, index))
 	elif raw.startswith('socks://'):
 		nodes.append(socks_node(raw, index))
+	elif raw.startswith(('hysteria2://', 'hy2://')):
+		nodes.append(hysteria2_node(raw, index))
 	else:
 		raise SystemExit(f'unsupported proxy node scheme at line {index}')
 
@@ -207,15 +255,15 @@ for node in nodes:
 		else:
 			print(f'    {key}: {str(value).lower()}')
 PY
-	PROXY_PROVIDERS_YAML="  subscription:
+	PROXY_PROVIDERS_YAML+="  ${CUSTOM_NODES_PROVIDER}:
     type: file
-    path: ./subscription.yaml
+    path: ${CUSTOM_NODES_FILE}
     health-check:
       enable: true
       interval: 300
       url: https://www.gstatic.com/generate_204
 "
-	CHECKIN_USE_YAML="      - subscription
+	CHECKIN_USE_YAML+="      - ${CUSTOM_NODES_PROVIDER}
 "
 fi
 
@@ -278,6 +326,9 @@ if [[ -n "${PROXY_SUBSCRIPTION_URL:-}" ]]; then
 fi
 if [[ -n "${PROXY_SUBSCRIPTION_URL_2:-}" ]]; then
 	EXPECTED_PROVIDERS+=" subscription_2"
+fi
+if [[ "${CUSTOM_NODES_PROVIDER}" == "custom_nodes" ]]; then
+	EXPECTED_PROVIDERS+=" custom_nodes"
 fi
 if [[ -n "${EXPECTED_PROVIDERS}" ]]; then
 	PROVIDERS_READY=false

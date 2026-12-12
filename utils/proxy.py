@@ -251,8 +251,33 @@ def active_proxy_node(node_name: str | None, *, account_name: str = '') -> Gener
 				debug_print(f'[WARN] {prefix}Failed to restore proxy node to "{previous_node}"')
 
 
+_IPV4_ECHO_URLS = (
+	'https://checkip.amazonaws.com',
+	'https://1.1.1.1/cdn-cgi/trace',
+)
+_NON_TRACE_DOMAINS: set[str] = set()
+
+
+def _is_non_trace_response(response: httpx.Response) -> bool:
+	if response.status_code == 404:
+		return True
+	content_type = response.headers.get('content-type', '').lower()
+	return response.status_code == 200 and 'text/html' in content_type
+
+
+def _parse_exit_ip(text: str, *, ipv4_only: bool = False) -> str:
+	fields = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+	raw_ip = fields['ip'].strip() if 'ip' in fields else text.strip()
+	parsed_ip = ipaddress.ip_address(raw_ip)
+	if ipv4_only and parsed_ip.version != 4:
+		raise ValueError('Non-IPv4 exit IP')
+	if not parsed_ip.is_global:
+		raise ValueError('Non-public exit IP')
+	return str(parsed_ip)
+
+
 def probe_proxy_ip(node_name: str, domain: str) -> str:
-	"""确认目标站可达且两次同域 trace 的公网出口一致；不登录、不签到。"""
+	"""确认目标站可达且两次出口检测的公网 IP 一致；同域无 trace 时回退纯 IPv4 出口探测。"""
 	server = get_proxy_server()
 	if not server:
 		raise ProxyNodeSwitchError('Exit IP verification requires CHECKIN_PROXY_URL')
@@ -266,20 +291,54 @@ def probe_proxy_ip(node_name: str, domain: str) -> str:
 				headers={'Cache-Control': 'no-cache', 'Connection': 'close'},
 			) as client:
 
-				def read_ip() -> str:
+				def read_domain_trace() -> str | None:
 					response = client.get(f'{domain}/cdn-cgi/trace')
+					if _is_non_trace_response(response):
+						return None
 					response.raise_for_status()
 					fields = dict(line.split('=', 1) for line in response.text.splitlines() if '=' in line)
-					ip = ipaddress.ip_address(fields.get('ip', ''))
-					if not ip.is_global:
+					parsed_ip = ipaddress.ip_address(fields.get('ip', ''))
+					if not parsed_ip.is_global:
 						raise ValueError('Non-public exit IP')
-					return str(ip)
+					return str(parsed_ip)
 
-				ip = read_ip()
+				def read_external_ipv4(preferred_url: str | None = None) -> tuple[str, str]:
+					urls = (preferred_url,) if preferred_url else _IPV4_ECHO_URLS
+					last_error: Exception | None = None
+					for echo_url in urls:
+						try:
+							response = client.get(echo_url)
+							response.raise_for_status()
+							return _parse_exit_ip(response.text, ipv4_only=True), echo_url
+						except (httpx.HTTPError, ValueError) as exc:
+							last_error = exc
+					raise last_error or ValueError('Unable to determine external IPv4 exit')
+
+				used_fallback = domain in _NON_TRACE_DOMAINS
+				external_url: str | None = None
+				if used_fallback:
+					exit_ip, external_url = read_external_ipv4()
+				else:
+					domain_ip = read_domain_trace()
+					if domain_ip is None:
+						used_fallback = True
+						exit_ip, external_url = read_external_ipv4()
+					else:
+						exit_ip = domain_ip
+
 				status = client.get(f'{domain}/api/status')
 				status.raise_for_status()
-				if status.json().get('success') is not True or read_ip() != ip:
-					raise ValueError('Target unavailable or exit IP changed during probe')
-				return ip
+				if status.json().get('success') is not True:
+					raise ValueError('Target unavailable during probe')
+
+				second_ip: str | None
+				if used_fallback:
+					_NON_TRACE_DOMAINS.add(domain)
+					second_ip, _ = read_external_ipv4(external_url)
+				else:
+					second_ip = read_domain_trace()
+				if second_ip != exit_ip:
+					raise ValueError('Exit IP changed during probe')
+				return exit_ip
 		except (httpx.HTTPError, ValueError, AttributeError) as exc:
 			raise ProxyNodeSwitchError(f'Exit IP/target verification failed ({type(exc).__name__})') from None
