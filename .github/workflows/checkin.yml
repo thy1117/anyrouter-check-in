@@ -7,7 +7,7 @@ on:
         type: string
         default: ''
       nianhua_test:
-        description: '只测试一个年华新站账号，target_accounts 填写 用户名:数字ID，不要填密码或令牌'
+        description: '年华新站测试。target_accounts 留空只查公开签到开关，测试单账号请填 用户名:数字ID。不要填密码或令牌'
         type: boolean
         default: false
       manual_no_challenges:
@@ -342,15 +342,28 @@ jobs:
     permissions:
       contents: read
     steps:
+    - name: 仅检查年华公开签到开关
+      if: inputs.target_accounts == ''
+      shell: bash
+      run: |
+        curl --fail --silent --show-error --max-time 20 https://api.nianhua.cloud/api/status |
+          jq -er 'if .success == true and (.data.checkin_enabled | type) == "boolean"
+                  then "年华 checkin_enabled=\(.data.checkin_enabled)（未登录，未查询个人状态，未提交签到）"
+                  else error("无法确认年华签到开关") end' | tee -a "$GITHUB_STEP_SUMMARY"
     - uses: actions/checkout@v6
+      if: inputs.target_accounts != ''
       with:
         persist-credentials: false
     - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      if: inputs.target_accounts != ''
     - uses: actions/setup-python@v6
+      if: inputs.target_accounts != ''
       with:
         python-version: '3.11'
     - run: uv sync --frozen --no-dev
+      if: inputs.target_accounts != ''
     - name: 年华新站单账号签到
+      if: inputs.target_accounts != ''
       env:
         NIANHUA_ACCOUNTS: ${{ secrets.NIANHUA_ACCOUNTS }}
         PYTHON_DOTENV_DISABLED: '1'
