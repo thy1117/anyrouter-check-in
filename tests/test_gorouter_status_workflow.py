@@ -15,7 +15,7 @@ def test_gorouter_status_dispatch_is_isolated_and_read_only():
 	job = config['jobs']['gorouter-status']
 	assert (
 		job['if']
-		== "${{ github.event_name == 'workflow_dispatch' && !inputs.sidrune_checkin_only && inputs.gorouter_status_only }}"
+		== "${{ github.event_name == 'workflow_dispatch' && !inputs.sidrune_checkin_only && inputs.gorouter_status_only && !inputs.nianhua_test }}"
 	)
 	assert job['permissions'] == {'contents': 'read'}
 	steps = job['steps']
@@ -43,7 +43,7 @@ def _workflow_job_runs(job_if, flags):
 	return bool(eval(expression, {'__builtins__': {}}, {}))
 
 
-@pytest.mark.parametrize('values', product([False, True], repeat=6))
+@pytest.mark.parametrize('values', product([False, True], repeat=7))
 def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
 	config = yaml.safe_load(WORKFLOW.read_text())
 	flags = dict(
@@ -55,6 +55,7 @@ def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
 				'xiaobai_test',
 				'xiaobai_config_only',
 				'sheapi_proxy_only',
+				'nianhua_test',
 			),
 			values,
 		)
@@ -69,9 +70,14 @@ def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
 			'xiaobai-test',
 			'sheapi-proxy-test',
 			'sidrune-checkin-test',
+			'nianhua-test',
 		)
 	}
+	if flags['nianhua_test']:
+		assert [name for name, runs_job in runs.items() if runs_job] == ['nianhua-test']
+		return
 	assert runs == {
+		'nianhua-test': False,
 		'checkin': not any(flags.values()),
 		'sidrune-checkin-test': flags['sidrune_checkin_only'],
 		'gorouter-status': not flags['sidrune_checkin_only'] and flags['gorouter_status_only'],

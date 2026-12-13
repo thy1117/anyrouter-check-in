@@ -131,20 +131,23 @@ def test_kapibala_provider_uses_newapi_refresh_auth(monkeypatch):
 	assert provider.use_proxy is False
 
 
-def test_nianhua_provider_uses_turnstile_checkin(monkeypatch):
+def test_nianhua_provider_uses_current_site_and_token_checkin(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)
 	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
 
 	config = AppConfig.load_from_env()
 	provider = config.providers['nianhua']
 
-	assert provider.domain == 'https://us-3.nianhuaapi.com'
+	assert provider.domain == 'https://api.nianhua.cloud'
 	assert provider.sign_in_path == '/api/user/checkin'
 	assert provider.check_in_status_path == '/api/user/checkin'
 	assert provider.user_info_path == '/api/user/self'
+	assert provider.auth_refresh_path is None
+	assert provider.api_user_key == ''
 	assert provider.checkin_turnstile is True
-	assert provider.turnstile_site_key == '0x4AAAAAAEwhg3PtOuQNLdRd'
-	assert provider.persist_profile is True
+	assert provider.turnstile_site_key == ''
+	assert provider.turnstile_header == 'X-Turnstile-Token'
+	assert provider.persist_profile is False
 	assert provider.use_proxy is False
 
 

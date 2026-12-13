@@ -25,6 +25,7 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
 
 from utils.browser import (
 	BrowserLoginResult,
@@ -816,6 +817,32 @@ def parse_gorouter_checkin_result(status_code: int, body: str) -> tuple[bool, bo
 	if status_code != 200:
 		return False, False, f'Check-in failed - HTTP {status_code} {message or "unknown error"}'
 	return False, False, f'Check-in failed - {message or "unknown error"}'
+
+
+def parse_nianhua_checkin_status(status_code: int, body: str) -> tuple[bool, object | None, str | None]:
+	"""读取 Nianhua 今日状态和当前规则版本。"""
+	if status_code != 200:
+		return False, None, f'Nianhua check-in status failed - HTTP {status_code}'
+
+	try:
+		payload = json.loads(body)
+	except json.JSONDecodeError:
+		return False, None, 'Nianhua check-in status failed - invalid JSON'
+
+	if not isinstance(payload, dict) or payload.get('success') is not True:
+		message = _response_message(body)
+		return False, None, f'Nianhua check-in status failed - {message}'
+
+	data = payload.get('data')
+	stats = data.get('stats') if isinstance(data, dict) else None
+	if not isinstance(stats, dict) or type(stats.get('checked_in_today')) is not bool:
+		return False, None, 'Nianhua check-in status failed - missing checked_in_today'
+
+	policy_revision = data.get('policy_revision')
+	if stats['checked_in_today'] is False and policy_revision in (None, '', 0, '0'):
+		return False, None, 'Nianhua check-in status failed - missing policy_revision'
+
+	return stats['checked_in_today'], policy_revision, None
 
 
 def unwrap_api_data(payload: object) -> object:
@@ -2256,6 +2283,86 @@ def _gorouter_status_path(provider_config, month: str) -> str:
 	status_path = provider_config.check_in_status_path or provider_config.sign_in_path
 	separator = '&' if '?' in status_path else '?'
 	return f'{status_path}{separator}month={month}'
+
+
+async def run_nianhua_form_check_in(account: AccountConfig, account_name: str, provider_config):
+	origin = 'https://api.nianhua.cloud'
+	if provider_config.domain != origin:
+		return False, None, attach_check_in_error(None, '年华登录地址不是新站，未提交密码')
+	settings = load_browser_login_settings(account_name, 'nianhua', persist_profile=False)
+	try:
+		async with async_playwright() as playwright:
+			browser = await playwright.chromium.launch(channel='chrome', headless=settings.headless)
+			page = await browser.new_page(locale='zh-CN')
+			page.set_default_timeout(settings.wait_timeout_ms)
+			await page.goto(f'{origin}/activities', wait_until='domcontentloaded')
+			await page.wait_for_url(f'{origin}/sign-in**')
+			if page.url.partition('?')[0] != f'{origin}/sign-in':
+				return False, None, attach_check_in_error(None, '年华登录页地址异常，未提交密码')
+			await page.locator('input[name=username]').fill(account.username)
+			await page.locator('input[name=password]').fill(account.password)
+			login = page.locator('button[type=submit]:enabled')
+			challenge = page.get_by_text('确认验证', exact=True)
+			await login.or_(challenge).first.wait_for()
+			if await challenge.is_visible():
+				return False, None, attach_check_in_error(None, '年华登录需要人工验证，未提交登录或签到')
+			return await check_in_nianhua_activity(page, account, login=login)
+	except PlaywrightTimeoutError:
+		return False, None, attach_check_in_error(None, '年华页面超时，请检查登录或人工验证')
+	except Exception as exc:
+		return False, None, attach_check_in_error(None, f'年华网页登录失败：{type(exc).__name__}，未重试')
+
+
+async def check_in_nianhua_activity(page, account: AccountConfig, *, login=None):
+	origin = 'https://api.nianhua.cloud'
+	activity_url = f'{origin}/activities'
+	before = None
+	check_in_attempted = False
+
+	def identity_response(response):
+		return (
+			response.status == 200
+			and response.request.method == 'GET'
+			and response.url.partition('?')[0] == f'{origin}/api/user/self'
+		)
+
+	def daily_status(response):
+		return response.request.method == 'GET' and response.url.partition('?')[0] == f'{origin}/api/user/checkin'
+
+	try:
+		async with page.expect_response(identity_response) as identity, page.expect_response(daily_status) as daily:
+			if login is None:
+				await page.goto(activity_url, wait_until='domcontentloaded')
+			else:
+				await login.click()
+		profile = await identity.value
+		before = parse_user_info_response(profile.status, await profile.text())
+		if not before.get('success') or not account.username or before.get('username') != account.username:
+			return False, None, attach_check_in_error(None, '无法核对年华用户名，未提交签到')
+		if account.api_user and str(before.get('user_id')) != str(account.api_user):
+			return False, None, attach_check_in_error(None, '年华账号 ID 不符，未提交签到')
+		result = await daily.value
+		checked, _, error = parse_nianhua_checkin_status(result.status, await result.text())
+		if error:
+			return False, before, attach_check_in_error(before, '无法读取年华签到状态，未提交签到')
+		if page.url.partition('?')[0].partition('#')[0] != activity_url:
+			return False, before, attach_check_in_error(before, '未进入年华活动页，未提交签到')
+		if not checked:
+			if await page.get_by_text('确认验证', exact=True).is_visible():
+				return False, before, attach_check_in_error(before, '年华需要人工验证，未提交签到')
+			async with page.expect_response(daily_status) as confirmation:
+				check_in_attempted = True
+				await page.get_by_role('button', name=re.compile(r'^(立即|今日|每日)?签到$')).click()
+			result = await confirmation.value
+			checked, _, _ = parse_nianhua_checkin_status(result.status, await result.text())
+		if checked:
+			return True, before, {**before, 'checked_in_today': True, 'check_in_submitted': check_in_attempted}
+		error = '年华签到未确认，未重复提交'
+	except PlaywrightTimeoutError:
+		error = '年华签到未确认，未重复提交' if check_in_attempted else '年华页面超时，请检查登录或人工验证'
+	except Exception as exc:
+		error = f'年华网页签到失败：{type(exc).__name__}，未重试'
+	return False, before, attach_check_in_error(before, error)
 
 
 async def _check_in_in_authenticated_page(
