@@ -29,7 +29,10 @@ def group_account_report(content: str, accounts: list[AccountConfig]) -> str:
 	start = next((index for index, line in enumerate(lines) if line in headings), None)
 	if start is None or not accounts:
 		return content
-	end = next((index for index in range(start, len(lines)) if lines[index].startswith('[SCREENSHOT]')), len(lines))
+	end = next(
+		(index for index in range(start, len(lines)) if lines[index].startswith(('[SCREENSHOT]', '⏭️ ', '⏭ '))),
+		len(lines),
+	)
 	providers = {account.get_display_name(index): account.provider for index, account in enumerate(accounts)}
 	counts = Counter(account.provider for account in accounts)
 	sections: dict[str, list[tuple[str, str]]] = {heading: [] for heading in headings}

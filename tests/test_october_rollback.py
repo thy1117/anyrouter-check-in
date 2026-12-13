@@ -32,12 +32,15 @@ def configured(monkeypatch):
 		'format_check_in_notification',
 		'is_checked_in_status',
 		'run_check_in_requests',
+		'main',
 		'notify',
 		'save_balance_hash',
 	):
 		monkeypatch.setattr(rollback.october, name, getattr(rollback.october, name))
 	monkeypatch.delenv('CHECKIN_TARGET_ACCOUNTS', raising=False)
 	monkeypatch.delenv('CHECKIN_DISABLE_NOTIFICATIONS', raising=False)
+	monkeypatch.delenv('CHECKIN_DAILY_STATE_FILE', raising=False)
+	monkeypatch.delenv('CHECKIN_STATE_GITHUB_TOKEN', raising=False)
 	monkeypatch.delenv('PROVIDERS', raising=False)
 	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
 	rollback.configure_engine()
@@ -392,3 +395,48 @@ async def test_october_check_in_account_uses_distinct_proxy_resolver_for_91token
 	)[0] is True
 	resolver.assert_called_once_with(account, provider, 0)
 	runner.assert_awaited_once_with(account, provider)
+
+
+async def test_october_daily_state_resets_next_day_and_targeted_runs_bypass_skip(monkeypatch, configured, tmp_path):
+	accounts = [AccountConfig(cookies=None, provider='test', name=f'acct-{i}') for i in range(2)]
+	state_file = tmp_path / 'daily.json'
+	monkeypatch.setenv('CHECKIN_DAILY_STATE_FILE', str(state_file))
+	monkeypatch.setenv('NOTIFY_EVERY_RUN', 'true')
+	monkeypatch.setattr(checkin, 'load_accounts_config', lambda: accounts)
+	monkeypatch.setattr(configured.AppConfig, 'load_from_env', lambda: SimpleNamespace(providers={}))
+	monkeypatch.setattr(configured, 'load_balance_hash', lambda: None)
+	monkeypatch.setattr(configured, 'save_balance_hash', Mock())
+	monkeypatch.setattr(configured, 'is_debug_enabled', lambda: False)
+	monkeypatch.setattr(configured, 'format_check_in_time', lambda: '2026-12-14 01:00:00')
+	info = {'success': True, 'quota': 5.0, 'used_quota': 0.0}
+	runner = AsyncMock(return_value=(True, info, info))
+	monkeypatch.setattr(configured, 'check_in_account', runner)
+	sender = Mock(return_value={'Telegram': True})
+	monkeypatch.setattr(checkin.notify, 'push_message', sender)
+	rollback.configure_engine()
+
+	with pytest.raises(SystemExit) as day1:
+		await configured.main()
+	assert day1.value.code == 0
+	assert runner.await_count == 2
+
+	# Targeted manual run still executes confirmed account without skipping.
+	runner.reset_mock()
+	monkeypatch.setenv('CHECKIN_TARGET_ACCOUNTS', 'acct-0')
+	rollback.configure_engine()
+	with pytest.raises(SystemExit) as targeted:
+		await configured.main()
+	assert targeted.value.code == 0
+	assert runner.await_count == 1
+	assert runner.await_args is not None
+	assert runner.await_args.args[0].name == 'acct-0'
+
+	# Next calendar day runs all accounts again.
+	runner.reset_mock()
+	monkeypatch.delenv('CHECKIN_TARGET_ACCOUNTS', raising=False)
+	monkeypatch.setattr(configured, 'format_check_in_time', lambda: '2026-12-15 01:00:00')
+	rollback.configure_engine()
+	with pytest.raises(SystemExit) as day2:
+		await configured.main()
+	assert day2.value.code == 0
+	assert runner.await_count == 2

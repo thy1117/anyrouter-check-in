@@ -5,10 +5,12 @@ The frozen source is kept separately so the rollback can be inspected against
 """
 
 import os
+import sys
 
 import checkin as current
 from legacy import checkin_20261004 as october
 from utils.config import AccountConfig
+from utils.daily_success import DailyStateError, create_daily_success_state
 from utils.notification_layout import group_account_report
 
 BASELINE_COMMIT = '852253d9befa060d2d14a941da110fa45fc22706'
@@ -140,10 +142,264 @@ def dispatch_http(
 	)
 
 
+_STANDALONE_PROVIDERS = ('xiaobai', 'sheapi', 'superapi', 'guyscode', 'aiaiai', 'nianhua', 'twinkle')
+
+
+async def main() -> None:
+	"""Run October's loop while skipping accounts already confirmed earlier today."""
+	if october.is_debug_enabled():
+		print('[INFO] DEBUG_MODE enabled')
+		proxy_server = os.getenv('CHECKIN_PROXY_URL', '').strip()
+		if proxy_server:
+			print(f'[INFO] Proxy endpoint available: {proxy_server} (enabled per provider use_proxy)')
+		else:
+			print('[INFO] CHECKIN_PROXY_URL not set; providers with use_proxy=true will run without proxy')
+	else:
+		print('[INFO] Debug mode disabled (set DEBUG_MODE=true to enable screenshots and verbose logs)')
+
+	print('[SYSTEM] AnyRouter.top multi-account auto check-in script started')
+	print(f'[TIME] Execution time: {october.format_check_in_time()}')
+
+	app_config = october.AppConfig.load_from_env()
+	print(f'[INFO] Loaded {len(app_config.providers)} provider configuration(s)')
+	if october.is_debug_enabled():
+		for provider_name, provider in sorted(app_config.providers.items()):
+			print(
+				f'[INFO] Provider "{provider_name}": use_proxy={provider.use_proxy}, '
+				f'request_in_page={provider.request_in_page}'
+			)
+
+	accounts = october.load_accounts_config()
+	if not accounts:
+		error_msg = '[FAILED] Unable to load account configuration, program exits'
+		print(error_msg)
+		october.notify.push_message('AnyRouter Check-in Alert', error_msg, msg_type='text')
+		sys.exit(1)
+
+	print(f'[INFO] Found {len(accounts)} account configurations')
+
+	target_accounts_env = os.getenv('CHECKIN_TARGET_ACCOUNTS', '').strip()
+	daily_state = None if target_accounts_env else create_daily_success_state(october.format_check_in_time()[:10])
+	last_balance_hash = october.load_balance_hash()
+
+	round_success_count = 0
+	attempted_count = 0
+	total_count = len(accounts)
+	skipped_items: list[str] = []
+	notification_content: list[str] = []
+	check_in_success_items: list[dict[str, str]] = []
+	current_balances: dict[str, dict[str, float]] = {}
+	account_check_in_details: dict[str, dict] = {}
+	need_notify = False
+	state_failed = False
+	provider_account_counts: dict[str, int] = {}
+
+	try:
+		for i, account in enumerate(accounts):
+			account_key = f'account_{i + 1}'
+			account_name = account.get_display_name(i)
+			provider_account_index = provider_account_counts.get(account.provider, 0)
+			provider_account_counts[account.provider] = provider_account_index + 1
+			if daily_state and daily_state.contains(account, i):
+				print(f'[SKIP] {account_name}: Confirmed successful today; no account request')
+				skipped_items.append(account_name)
+				continue
+
+			attempted_count += 1
+			try:
+				success, user_info_before, user_info_after = await october.check_in_account(
+					account,
+					i,
+					app_config,
+					provider_account_index=provider_account_index,
+				)
+				if success:
+					round_success_count += 1
+					if daily_state:
+						try:
+							daily_state.mark_success(account, i)
+						except DailyStateError as state_error:
+							state_failed = True
+							need_notify = True
+							print(f'[FAILED] {state_error}')
+
+				should_notify_this_account = False
+				if not success:
+					should_notify_this_account = True
+					need_notify = True
+					print(f'[NOTIFY] {account_name} failed, will send notification')
+				elif account.provider in _STANDALONE_PROVIDERS:
+					check_in_success_items.append(
+						{
+							'provider': account.provider,
+							'name': account_name,
+							'account_key': account_key,
+						}
+					)
+
+				if user_info_after and user_info_after.get('success'):
+					current_quota = user_info_after['quota']
+					current_used = user_info_after['used_quota']
+					current_balances[account_key] = {'quota': current_quota, 'used': current_used}
+
+					if user_info_before and user_info_before.get('success'):
+						before_quota = user_info_before['quota']
+						before_used = user_info_before['used_quota']
+						after_quota = user_info_after['quota']
+						after_used = user_info_after['used_quota']
+
+						total_before = before_quota + before_used
+						total_after = after_quota + after_used
+
+						account_check_in_details[account_key] = {
+							'name': account_name,
+							'provider': account.provider,
+							'index': i,
+							'before_quota': before_quota,
+							'before_used': before_used,
+							'after_quota': after_quota,
+							'after_used': after_used,
+							'check_in_reward': total_after - total_before,
+							'usage_increase': after_used - before_used,
+							'balance_change': after_quota - before_quota,
+							'success': success,
+						}
+
+				if should_notify_this_account:
+					if success:
+						notification_content.append(f'✅ {account_name} · 今日已签到')
+					else:
+						error = october.resolve_check_in_error(user_info_before, user_info_after)
+						notification_content.append(f'❌ {account_name} · {error}')
+
+			except Exception as e:
+				print(f'[FAILED] {account_name} processing exception: {e}')
+				need_notify = True
+				notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
+	finally:
+		# ponytail: flush remote daily state once per round (local checkpoint still written per account);
+		# move save() inside the loop if mid-run runner cancellation ever causes unwanted replays.
+		if daily_state:
+			try:
+				daily_state.save()
+			except DailyStateError as state_error:
+				state_failed = True
+				need_notify = True
+				print(f'[FAILED] {state_error}')
+			finally:
+				daily_state.close()
+
+	skipped_count = len(skipped_items)
+	success_count = skipped_count + round_success_count
+	failed_count = attempted_count - round_success_count
+
+	current_balance_hash = october.generate_balance_hash(current_balances) if current_balances else None
+	if current_balance_hash:
+		if last_balance_hash is None:
+			need_notify = True
+			print('[NOTIFY] First run detected, will send notification with current balances')
+		elif current_balance_hash != last_balance_hash:
+			need_notify = True
+			print('[NOTIFY] Balance changes detected, will send notification')
+		else:
+			print('[INFO] No balance changes detected')
+
+	if current_balance_hash and not target_accounts_env and not skipped_count:
+		october.save_balance_hash(current_balance_hash)
+
+	notify_every_run = october.should_notify_every_run()
+	if notify_every_run and not need_notify:
+		print('[NOTIFY] No failures or balance changes, but every-run notification is enabled')
+	need_notify = need_notify or notify_every_run
+
+	if need_notify:
+		if failed_count == 0 and not state_failed:
+			result_icon = '✅'
+		elif success_count > 0:
+			result_icon = '⚠️'
+		else:
+			result_icon = '❌'
+		summary = [
+			f'{result_icon} 签到结果：{round_success_count}/{attempted_count} 成功',
+			f'🕘 {october.format_check_in_time()}',
+		]
+		if skipped_count:
+			summary.append(f'⏭️ 今日此前已成功：{skipped_count} 个；本次执行：{attempted_count} 个')
+		if state_failed:
+			summary.append('⚠️ 当日成功记录保存失败，请检查运行日志')
+		if failed_count:
+			summary.append(f'❌ 失败：{failed_count} 个')
+		if notification_content:
+			summary.extend(['', '❌ 失败详情', '\n'.join(notification_content)])
+		if check_in_success_items:
+			summary.extend(['', '✅ 独立签到成功'])
+			grouped_items: dict[str, list[dict[str, str]]] = {}
+			for item in check_in_success_items:
+				grouped_items.setdefault(item['provider'], []).append(item)
+
+			sorted_providers = sorted(
+				grouped_items.keys(),
+				key=lambda x: _STANDALONE_PROVIDERS.index(x) if x in _STANDALONE_PROVIDERS else 999,
+			)
+			for idx, p in enumerate(sorted_providers):
+				if idx > 0:
+					summary.append('')
+				for item in sorted(grouped_items[p], key=lambda x: x['name']):
+					acc_key = item.get('account_key')
+					if acc_key and acc_key in account_check_in_details:
+						summary.append(october.format_check_in_notification(account_check_in_details[acc_key]))
+					else:
+						summary.append(f'✅ {item["name"]} · 今日已签到')
+		balance_lines = [
+			october.format_check_in_notification(account_check_in_details[key])
+			for key in sorted(
+				account_check_in_details,
+				key=lambda k: (
+					account_check_in_details[k].get('provider', ''),
+					account_check_in_details[k].get('index', 0),
+				),
+			)
+			if account_check_in_details[key].get('provider') not in _STANDALONE_PROVIDERS
+		]
+		if balance_lines:
+			summary.extend(['', '💰 余额明细', '\n'.join(balance_lines)])
+		if skipped_items:
+			summary.extend(
+				[
+					'',
+					'⏭️ 今日此前已跳过',
+					*(f'⏭️ {name} · 今日此前已成功，已跳过' for name in skipped_items),
+				]
+			)
+
+		notify_content = '\n'.join(summary)
+		screenshot_paths = october.take_pending_screenshots() if october.is_debug_enabled() else []
+		if screenshot_paths:
+			github_run_id = os.getenv('GITHUB_RUN_ID', '').strip()
+			github_repo = os.getenv('GITHUB_REPOSITORY', '').strip()
+			screenshot_hint = f'[SCREENSHOT] {len(screenshot_paths)} debug screenshot(s) saved'
+			if github_run_id and github_repo:
+				run_url = f'https://github.com/{github_repo}/actions/runs/{github_run_id}'
+				screenshot_hint += f'. Download artifact `checkin-screenshots-{github_run_id}` from: {run_url}'
+			else:
+				screenshot_hint += ' to `checkin_screenshots/`'
+			notify_content += f'\n\n{screenshot_hint}'
+
+		print(notify_content)
+		october.notify.push_message('AnyRouter Check-in Alert', notify_content, msg_type='text')
+		print('[NOTIFY] Notification sent after check-in run')
+	else:
+		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
+
+	october.write_run_summary(success_count, total_count)
+	sys.exit(0 if total_count > 0 and success_count == total_count and not state_failed else 1)
+
+
 def configure_engine():
 	"""Install bounded compatibility changes into the frozen engine only."""
 	october._run_account_checkin = dispatch_account
 	october.load_accounts_config = load_current_accounts
+	october.main = main
 	october.resolve_account_proxy_node = current.resolve_account_proxy_node
 	# These parsers reject absent/invalid balance data, instead of making it $0.
 	october.newapi_quota_pair = current.newapi_quota_pair

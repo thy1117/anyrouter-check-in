@@ -72,9 +72,9 @@ jobs:
       NOTIFY_EVERY_RUN: true
       CHECKIN_DISABLE_NOTIFICATIONS: 'true'
       CHECKIN_TARGET_ACCOUNTS: ${{ inputs.target_accounts }}
-      # Every regular external dispatch processes the full current account set.
-      CHECKIN_DAILY_STATE_FILE: ''
-      CHECKIN_STATE_GITHUB_TOKEN: ''
+      # Skip accounts already confirmed successful earlier on the same Asia/Shanghai day.
+      CHECKIN_DAILY_STATE_FILE: checkin-state/daily-success.json
+      CHECKIN_STATE_GITHUB_TOKEN: ${{ github.token }}
     steps:
     - uses: actions/checkout@v6
 
