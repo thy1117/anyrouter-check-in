@@ -74,9 +74,10 @@ def test_mtnapi_account_checkin(monkeypatch, claimed, slot, name):
 	assert before['quota'] == after['quota'] == 1.25
 	assert sum(request.method == 'POST' for request in requests) == int(not claimed)
 	workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/checkin.yml').read_text(encoding='utf-8')
-	regular_job = workflow.split('\n  checkin:\n', 1)[1].split('\n  gorouter-status:', 1)[0]
-	binding = 'EXTRA_ACCOUNTS_%d: ${{ secrets.EXTRA_ACCOUNTS_%d }}' % (slot, slot)
-	assert regular_job.count(binding) == workflow.count(binding) == 1
+	assert f'EXTRA_ACCOUNTS_{slot}:' not in workflow
+	assert f'secrets.EXTRA_ACCOUNTS_{slot}' not in workflow
+	assert 'EXTRA_ACCOUNTS_21:' not in workflow
+	assert 'secrets.EXTRA_ACCOUNTS_21' not in workflow
 
 
 @pytest.fixture(scope='module')

@@ -226,6 +226,8 @@ def welfare_session(monkeypatch):
 		*,
 		checked=True,
 		profile=None,
+		public_settings=None,
+		public_settings_response=None,
 		exchange_response=None,
 		checkin_status=200,
 		confirmed=True,
@@ -242,6 +244,12 @@ def welfare_session(monkeypatch):
 			'exchange_spending_threshold': 0,
 			**(profile or {}),
 		}
+		settings_data = {
+			'tencent_captcha_enabled': False,
+			'aliyun_captcha_enabled': False,
+			'turnstile_enabled': False,
+			**(public_settings or {}),
+		}
 		requests = []
 		wallet = 2.5
 
@@ -249,6 +257,12 @@ def welfare_session(monkeypatch):
 			nonlocal wallet
 			requests.append(request)
 			assert request.url.host == 'sidrune.ai'
+			if request.url.path == '/api/v1/settings/public':
+				assert request.method == 'GET'
+				assert 'Authorization' not in request.headers
+				if isinstance(public_settings_response, Exception):
+					raise public_settings_response
+				return public_settings_response or httpx.Response(200, json={'code': 0, 'data': settings_data})
 			assert request.headers['Authorization'] == f'Bearer test-{name}'
 			if request.url.path == '/api/v1/auth/me':
 				assert request.method == 'GET'
@@ -291,9 +305,65 @@ def test_sidrune_exchanges_fresh_full_welfare_balance_after_checkin(welfare_sess
 	posts = [request for request in requests if request.method == 'POST']
 	assert len(posts) == (1 if checked else 2)
 	assert json.loads(posts[-1].content) == {'amount': 1.09272526}
-	assert requests[-3].url.path == '/api/v1/welfare/profile'
+	assert requests[-4].url.path == '/api/v1/welfare/profile'
+	assert requests[-3].url.path == '/api/v1/settings/public'
 	assert requests[-2].url.path == '/api/v1/welfare/exchange/balance'
 	assert requests[-1].url.path == '/api/v1/auth/me'
+
+
+@pytest.mark.parametrize(
+	('captcha_flag', 'label'),
+	[
+		('tencent_captcha_enabled', 'tencent'),
+		('aliyun_captcha_enabled', 'aliyun'),
+		('turnstile_enabled', 'turnstile'),
+	],
+)
+@pytest.mark.parametrize('checked', [False, True])
+def test_sidrune_skips_auto_exchange_when_interactive_captcha_enabled(
+	welfare_session, capsys, captcha_flag, label, checked
+):
+	(success, before, after), requests = welfare_session(
+		checked=checked,
+		public_settings={captcha_flag: True},
+	)
+	assert success is True
+	assert before['quota'] == after['quota'] == 2.5
+	assert [request.url.path for request in requests if request.method == 'POST'] == (
+		[] if checked else ['/api/v1/welfare/checkin']
+	)
+	output = capsys.readouterr().out
+	assert f'interactive captcha ({label})' in output and 'skipping auto-exchange' in output
+
+
+def test_sidrune_exchange_only_reports_interactive_captcha_without_submitting(welfare_session):
+	(success, before, after), requests = welfare_session(
+		checked=True,
+		public_settings={'tencent_captcha_enabled': True},
+		exchange_only=True,
+	)
+	assert success is False
+	assert before['quota'] == after['quota'] == 2.5
+	assert 'interactive captcha (tencent)' in after['check_in_error']
+	assert 'no retry' in after['check_in_error']
+	assert all(request.method == 'GET' for request in requests)
+
+
+@pytest.mark.parametrize(
+	'settings_response',
+	[
+		httpx.Response(502, text='<html>private-token</html>'),
+		httpx.Response(200, text='private-token'),
+		httpx.Response(200, json={'code': 1, 'message': 'private-token'}),
+		httpx.ReadTimeout('private-token'),
+	],
+)
+def test_sidrune_public_settings_error_aborts_exchange_without_leaking_body(welfare_session, capsys, settings_response):
+	(success, before, after), requests = welfare_session(public_settings_response=settings_response)
+	assert success is False and before['quota'] == after['quota'] == 2.5
+	assert 'no exchange submitted' in after['check_in_error'] and 'no retry' in after['check_in_error']
+	assert all(request.method == 'GET' for request in requests)
+	assert 'private-token' not in after['check_in_error'] + capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

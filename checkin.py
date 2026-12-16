@@ -74,7 +74,13 @@ XIAOBAI_RETRY_STATUS_CODES = (502, 503, 504)
 XIAOBAI_BROWSER_REQUEST_TIMEOUT_SECONDS = 30
 XIAOBAI_VERIFICATION_TIMEOUT_SECONDS = 75
 BEARER_LOGIN_MAX_ATTEMPTS = 3
+SIDRUNE_PUBLIC_SETTINGS_PATH = '/api/v1/settings/public'
 SIDRUNE_WELFARE_EXCHANGE_PATH = '/api/v1/welfare/exchange/balance'
+SIDRUNE_EXCHANGE_CAPTCHA_FIELDS = (
+	('tencent_captcha_enabled', 'tencent'),
+	('aliyun_captcha_enabled', 'aliyun'),
+	('turnstile_enabled', 'turnstile'),
+)
 CAPTCHA_RETRY_KEYWORDS = ('验证码', 'captcha', '过期', 'expired', 'invalid code')
 # SheApi 走 Cloudflare，源站短暂 502/504 时每次换新验证码图片再试，与小白分支一致。
 CAPTCHA_RETRY_STATUS_CODES = XIAOBAI_RETRY_STATUS_CODES
@@ -872,8 +878,47 @@ def parse_sub2api_profile_response(status_code: int, body: str) -> dict:
 	}
 
 
+def _sidrune_exchange_captcha_providers(client, provider_config) -> tuple[list[str] | None, str | None]:
+	"""读取 Sidrune 公开配置，确认福利兑换是否启用了交互式人机验证。"""
+	try:
+		response = client.get(
+			f'{provider_config.domain}{SIDRUNE_PUBLIC_SETTINGS_PATH}',
+			timeout=30,
+		)
+	except httpx.HTTPError as exc:
+		return (
+			None,
+			f'Sidrune public settings unavailable - {type(exc).__name__}; no exchange submitted; no retry',
+		)
+	if response.status_code != 200:
+		return (
+			None,
+			f'Sidrune public settings unavailable - HTTP {response.status_code}; no exchange submitted; no retry',
+		)
+	try:
+		payload = response.json()
+	except ValueError:
+		return None, 'Sidrune public settings invalid JSON; no exchange submitted; no retry'
+	data = unwrap_api_data(payload)
+	if (
+		not isinstance(payload, dict)
+		or type(payload.get('code')) is not int
+		or payload['code'] != 0
+		or not isinstance(data, dict)
+	):
+		return None, 'Sidrune public settings invalid response; no exchange submitted; no retry'
+	enabled = [label for field, label in SIDRUNE_EXCHANGE_CAPTCHA_FIELDS if data.get(field) is True]
+	return enabled, None
+
+
 def exchange_sidrune_welfare_balance(
-	client, account_name: str, provider_config, headers: dict, profile: dict
+	client,
+	account_name: str,
+	provider_config,
+	headers: dict,
+	profile: dict,
+	*,
+	exchange_only: bool = False,
 ) -> str | None:
 	"""把已解锁且满足门槛的 Sidrune 福利余额兑换到钱包。"""
 	if profile.get('exchange_unlocked') is not True:
@@ -897,6 +942,22 @@ def exchange_sidrune_welfare_balance(
 		return 'Sidrune welfare balance is invalid; no exchange submitted'
 	if amount == 0:
 		print(f'[INFO] {account_name}: Sidrune welfare balance is empty; skipping exchange')
+		return None
+
+	captcha_providers, settings_error = _sidrune_exchange_captcha_providers(client, provider_config)
+	if settings_error:
+		return settings_error
+	if captcha_providers:
+		providers_text = ', '.join(captcha_providers)
+		if exchange_only:
+			return (
+				f'Sidrune welfare exchange requires interactive captcha ({providers_text}); '
+				'manual exchange required; no retry'
+			)
+		print(
+			f'[INFO] {account_name}: Sidrune welfare exchange requires interactive captcha '
+			f'({providers_text}); skipping auto-exchange'
+		)
 		return None
 
 	response = client.post(
@@ -1824,7 +1885,12 @@ def run_bearer_check_in(
 						check_in_error = 'Sidrune check-in is not confirmed; no exchange submitted'
 					elif not checkin_only:
 						check_in_error = exchange_sidrune_welfare_balance(
-							client, account_name, provider_config, headers, welfare_profile
+							client,
+							account_name,
+							provider_config,
+							headers,
+							welfare_profile,
+							exchange_only=exchange_only,
 						)
 				except Exception as exc:
 					check_in_error = (

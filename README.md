@@ -275,11 +275,11 @@ FuturePPO 已内置，账号只需指定 `provider: "futureppo"`。该站只支�
 
 ### MTN API 签到
 
-MTN API（`https://mtnapi.com/checkin`）使用 Sub2API Bearer 认证。`MTNAPI-1125` 和 `MTNAPI-5237` 分别保存在仓库级 Secret `EXTRA_ACCOUNTS_130` 和 `EXTRA_ACCOUNTS_131`，配置 `provider: "mtnapi"` 和 `refresh_token`，随普通签到任务运行。首次运行先刷新并加密保存登录状态，后续运行读取保存的令牌。`GET /api/v1/redeem/checkin` 返回 `claimed: true` 时跳过提交；未签到时向同一路径 POST。
+`MTNAPI-1125`、`MTNAPI-5237`、`MTNAPI-8746`、`MTNAPI-3069`、`MTNAPI-9308`、`MTNAPI-wechat`、`MTNAPI-wechat1` 已从自动签到中移除（官方于 2026-12-15 下线 `/api/v1/redeem/checkin` 并返回 HTTP 410）；对应的仓库级 Secret `EXTRA_ACCOUNTS_130`、`EXTRA_ACCOUNTS_131`、`EXTRA_ACCOUNTS_149`、`production` Environment Secret `EXTRA_ACCOUNTS_161`–`EXTRA_ACCOUNTS_164`、工作流加载引用和加密运行令牌记录一并删除。内置 `mtnapi` Provider 保留供以后复用，不影响其他站点。
 
-千山账号 `MTNAPI-8746` 单独使用仓库级 Secret `EXTRA_ACCOUNTS_149`，`MTNAPI-3069`、`MTNAPI-9308`、`MTNAPI-wechat`、`MTNAPI-wechat1` 分别单独使用 `production` Environment Secret `EXTRA_ACCOUNTS_161`、`EXTRA_ACCOUNTS_162`、`EXTRA_ACCOUNTS_163`、`EXTRA_ACCOUNTS_164`，均包含 `access_token`、`refresh_token` 和 `http_only: true`。普通任务仅通过官方 API 直连；遇到验证页、重定向或限流即停止。此 Secret 不含模型 key。
+### Elysiver（烁）签到
 
-令牌刷新复用现有 `XIAOBAI_TOKEN_STATE_KEY` 和 `main` 加密存储，凭据不写入代码。
+`烁-thy1117` 已从自动签到中移除；对应的 `production` Environment Secret `EXTRA_ACCOUNTS_21` 和工作流加载引用一并删除。内置 `elysiver` Provider 保留供以后复用，不影响其他站点。
 
 ### LiveLove 签到
 
@@ -341,7 +341,7 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 ]
 ```
 
-脚本读取 `/api/v1/welfare/profile`，今日已签到则跳过重复签到，资格不足不提交；符合条件时调用 `/api/v1/welfare/checkin`。签到成功或确认今日已签到后，重新读取福利余额，对已解锁且满足消费门槛的账号调用 `/api/v1/welfare/exchange/balance`，把全部福利余额兑换到钱包。未解锁、未满足门槛或福利余额为零时跳过兑换；不自动抽奖、解锁或兑换套餐。兑换失败会保留错误并通知，本次不重放请求，下次任务会重新查询余额后再尝试。各账号复用自己的登录令牌，无需修改现有 Secret。令牌过期后复用已有的加密 Token 状态存储进行刷新，不把令牌提交到仓库。
+脚本读取 `/api/v1/welfare/profile`，今日已签到则跳过重复签到，资格不足不提交；符合条件时调用 `/api/v1/welfare/checkin`。签到成功或确认今日已签到后，重新读取福利余额；对已解锁、满足消费门槛且余额大于零的账号，先查询 `/api/v1/settings/public` 确认未开启交互式人机验证（腾讯防水墙、阿里云验证或 Turnstile）后再调用 `/api/v1/welfare/exchange/balance` 把全部福利余额兑换到钱包。若站点开启了交互式验证码，日常签到会跳过自动兑换并保持签到成功状态，福利余额留待前往 `https://sidrune.ai/welfare/exchange` 手动兑换；未解锁、未满足门槛或福利余额为零时同样跳过兑换，不自动抽奖、解锁或兑换套餐。其他兑换失败会保留错误并通知，本次不重放请求。各账号复用自己的登录令牌，无需修改现有 Secret。令牌过期后复用已有的加密 Token 状态存储进行刷新，不把令牌提交到仓库。
 
 单独验证兑换时，在 Actions 的手动运行选项中勾选 `sidrune_exchange_only`。该入口只加载上述两个账号，不执行任何签到、抽奖或其他站点任务；记录每个账号兑换前后的钱包余额，必要时安全刷新并保存加密令牌状态。
 
