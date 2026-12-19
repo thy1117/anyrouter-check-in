@@ -43,7 +43,7 @@ def _workflow_job_runs(job_if, flags):
 	return bool(eval(expression, {'__builtins__': {}}, {}))
 
 
-@pytest.mark.parametrize('values', product([False, True], repeat=6))
+@pytest.mark.parametrize('values', product([False, True], repeat=4))
 def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
 	config = yaml.safe_load(WORKFLOW.read_text())
 	flags = dict(
@@ -52,8 +52,6 @@ def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
 				'sidrune_checkin_only',
 				'gorouter_status_only',
 				'sidrune_exchange_only',
-				'xiaobai_test',
-				'xiaobai_config_only',
 				'sheapi_proxy_only',
 			),
 			values,
@@ -66,7 +64,6 @@ def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
 			'checkin',
 			'gorouter-status',
 			'sidrune-exchange-test',
-			'xiaobai-test',
 			'sheapi-proxy-test',
 			'sidrune-checkin-test',
 		)
@@ -78,13 +75,6 @@ def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
 		'sidrune-exchange-test': not flags['sidrune_checkin_only']
 		and flags['sidrune_exchange_only']
 		and not flags['gorouter_status_only'],
-		'xiaobai-test': (
-			not flags['sidrune_checkin_only']
-			and not flags['gorouter_status_only']
-			and not flags['sidrune_exchange_only']
-			and not flags['sheapi_proxy_only']
-			and (flags['xiaobai_test'] or flags['xiaobai_config_only'])
-		),
 		'sheapi-proxy-test': (
 			not flags['sidrune_checkin_only']
 			and not flags['gorouter_status_only']

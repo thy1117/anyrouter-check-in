@@ -32,32 +32,16 @@ on:
         description: 'Verify and allocate seven distinct SheApi exit IPs; no account requests or check-ins'
         type: boolean
         default: false
-      xiaobai_test:
-        description: 'Only test one Xiaobai account; skip every other site'
-        type: boolean
-        default: false
-      xiaobai_config_only:
-        description: 'Only identify the selected account Secret; no site requests'
-        type: boolean
-        default: false
-      xiaobai_account:
-        description: 'Exact Xiaobai account name (scoped test slots only)'
-        type: string
-        default: '小白Code-1125'
-      xiaobai_status_only:
-        description: 'Validate authentication/status without submitting check-in'
-        type: boolean
-        default: true
   
 
-# Serialize scheduled/manual runs sharing rotating Xiaobai credentials.
+# Serialize scheduled/manual runs sharing rotating Bearer credentials.
 concurrency:
   group: checkin-session-state-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
   checkin:
-    if: ${{ github.event_name != 'workflow_dispatch' || !(inputs.gorouter_status_only || inputs.xiaobai_test || inputs.xiaobai_config_only || inputs.sheapi_proxy_only || inputs.sidrune_exchange_only || inputs.sidrune_checkin_only) }}
+    if: ${{ github.event_name != 'workflow_dispatch' || !(inputs.gorouter_status_only || inputs.sheapi_proxy_only || inputs.sidrune_exchange_only || inputs.sidrune_checkin_only) }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -169,7 +153,6 @@ jobs:
         EXTRA_ACCOUNTS_9: ${{ secrets.EXTRA_ACCOUNTS_9 }}
         EXTRA_ACCOUNTS_10: ${{ secrets.EXTRA_ACCOUNTS_10 }}
         EXTRA_ACCOUNTS_12: ${{ secrets.EXTRA_ACCOUNTS_12 }}
-        EXTRA_ACCOUNTS_13: ${{ secrets.EXTRA_ACCOUNTS_13 }}
         EXTRA_ACCOUNTS_14: ${{ secrets.EXTRA_ACCOUNTS_14 }}
         EXTRA_ACCOUNTS_16: ${{ secrets.EXTRA_ACCOUNTS_16 }}
         EXTRA_ACCOUNTS_19: ${{ secrets.EXTRA_ACCOUNTS_19 }}
@@ -183,10 +166,6 @@ jobs:
         EXTRA_ACCOUNTS_38: ${{ secrets.EXTRA_ACCOUNTS_38 }}
         EXTRA_ACCOUNTS_39: ${{ secrets.EXTRA_ACCOUNTS_39 }}
         EXTRA_ACCOUNTS_41: ${{ secrets.EXTRA_ACCOUNTS_41 }}
-        EXTRA_ACCOUNTS_42: ${{ secrets.EXTRA_ACCOUNTS_42 }}
-        EXTRA_ACCOUNTS_43: ${{ secrets.EXTRA_ACCOUNTS_43 }}
-        EXTRA_ACCOUNTS_44: ${{ secrets.EXTRA_ACCOUNTS_44 }}
-        EXTRA_ACCOUNTS_45: ${{ secrets.EXTRA_ACCOUNTS_45 }}
         EXTRA_ACCOUNTS_46: ${{ secrets.EXTRA_ACCOUNTS_46 }}
         EXTRA_ACCOUNTS_52: ${{ secrets.EXTRA_ACCOUNTS_52 }}
         EXTRA_ACCOUNTS_54: ${{ secrets.EXTRA_ACCOUNTS_54 }}
@@ -211,8 +190,6 @@ jobs:
         EXTRA_ACCOUNTS_115: ${{ secrets.EXTRA_ACCOUNTS_115 }}
         EXTRA_ACCOUNTS_116: ${{ secrets.EXTRA_ACCOUNTS_116 }}
         EXTRA_ACCOUNTS_117: ${{ secrets.EXTRA_ACCOUNTS_117 }}
-        EXTRA_ACCOUNTS_122: ${{ secrets.EXTRA_ACCOUNTS_122 }}
-        EXTRA_ACCOUNTS_123: ${{ secrets.EXTRA_ACCOUNTS_123 }}
         EXTRA_ACCOUNTS_125: ${{ secrets.EXTRA_ACCOUNTS_125 }}
         EXTRA_ACCOUNTS_126: ${{ secrets.EXTRA_ACCOUNTS_126 }}
         EXTRA_ACCOUNTS_139: ${{ secrets.EXTRA_ACCOUNTS_139 }}
@@ -435,99 +412,6 @@ jobs:
         include-hidden-files: true
         if-no-files-found: ignore
         retention-days: 14
-
-  xiaobai-test:
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.sidrune_checkin_only && !inputs.gorouter_status_only && !inputs.sidrune_exchange_only && !inputs.sheapi_proxy_only && (inputs.xiaobai_test || inputs.xiaobai_config_only) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    environment: production
-    permissions:
-      contents: write
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-
-    - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
-      with:
-        version: "latest"
-
-    - uses: actions/setup-python@v6
-      with:
-        python-version: '3.11'
-
-    - name: 安装 Python 依赖
-      run: uv sync --frozen --no-dev
-
-    - name: 缓存小白签到浏览器
-      if: ${{ !inputs.xiaobai_config_only && !inputs.xiaobai_status_only }}
-      uses: actions/cache@v5
-      with:
-        path: ~/.cloakbrowser
-        key: ${{ runner.os }}-cloakbrowser-v1
-
-    - name: 安装小白签到浏览器与系统依赖
-      if: ${{ !inputs.xiaobai_config_only && !inputs.xiaobai_status_only }}
-      run: |
-        uv run python -m playwright install-deps chromium
-        if ! command -v xvfb-run >/dev/null 2>&1; then
-          sudo apt-get update
-          sudo apt-get install -y xvfb
-        fi
-        uv run python -m cloakbrowser install
-
-    - name: 配置单账号 Oracle SG 测试代理
-      if: ${{ !inputs.xiaobai_config_only }}
-      timeout-minutes: 2
-      env:
-        PROXY_SUBSCRIPTION_URL: ''
-        PROXY_NODES: ${{ secrets.PROXY_NODES_XIAOBAI_ORACLE_SG }}
-        PROXY_TEST_URL: https://token.dialoguedui.com/custom/checkin_bonus_user
-        PROXY_NODE_NAME: Oracle-SG
-        MIHOMO_VERSION: v1.19.27
-        PROXY_REQUIRED: true
-      run: bash scripts/setup_mihomo_proxy.sh
-
-    - name: 只验证指定的小白账号
-      timeout-minutes: 7
-      env:
-        PYTHONUNBUFFERED: '1'
-        CHECKIN_TIMEZONE: Asia/Shanghai
-        CHECKIN_HEADLESS: 'false'
-        CHECKIN_HUMANIZE: 'true'
-        CHECKIN_WAIT_TIMEOUT_MS: '120000'
-        XIAOBAI_TEST_ACCOUNT: ${{ inputs.xiaobai_account }}
-        XIAOBAI_CONFIG_ONLY: ${{ inputs.xiaobai_config_only }}
-        XIAOBAI_STATUS_ONLY: ${{ inputs.xiaobai_status_only }}
-        XIAOBAI_TOKEN_STATE_KEY: ${{ secrets.XIAOBAI_TOKEN_STATE_KEY }}
-        XIAOBAI_STATE_GITHUB_TOKEN: ${{ github.token }}
-        EXTRA_ACCOUNTS_16: ${{ secrets.EXTRA_ACCOUNTS_16 }}
-        EXTRA_ACCOUNTS_13: ${{ secrets.EXTRA_ACCOUNTS_13 }}
-        EXTRA_ACCOUNTS_42: ${{ secrets.EXTRA_ACCOUNTS_42 }}
-        EXTRA_ACCOUNTS_43: ${{ secrets.EXTRA_ACCOUNTS_43 }}
-        EXTRA_ACCOUNTS_44: ${{ secrets.EXTRA_ACCOUNTS_44 }}
-        EXTRA_ACCOUNTS_45: ${{ secrets.EXTRA_ACCOUNTS_45 }}
-      run: |
-        if [ "$XIAOBAI_CONFIG_ONLY" = "true" ] || [ "$XIAOBAI_STATUS_ONLY" != "false" ]; then
-          uv run python -m scripts.check_xiaobai
-        else
-          xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run python -m scripts.check_xiaobai
-        fi
-
-    - name: 保存加密 Token 恢复检查点
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: xiaobai-encrypted-recovery-${{ github.run_id }}-${{ github.run_attempt }}
-        path: .xiaobai-token-recovery/*.fernet
-        include-hidden-files: true
-        if-no-files-found: ignore
-        retention-days: 14
-
-    - name: 停止代理
-      if: always()
-      run: bash scripts/stop_mihomo_proxy.sh
-
 
   sheapi-proxy-test:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.sidrune_checkin_only && !inputs.gorouter_status_only && !inputs.sidrune_exchange_only && inputs.sheapi_proxy_only }}

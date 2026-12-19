@@ -64,7 +64,7 @@ def test_exchange_entrypoint_cannot_run_checkin_or_other_sites(monkeypatch, caps
 
 def test_exchange_workflow_loads_no_other_sites_or_notifications():
 	text = Path('.github/workflows/checkin.yml').read_text()
-	job = text.split('\n  sidrune-exchange-test:', 1)[1].split('\n  xiaobai-test:', 1)[0]
+	job = text.split('\n  sidrune-exchange-test:', 1)[1].split('\n  sheapi-proxy-test:', 1)[0]
 	assert 'run: uv run python -m scripts.exchange_sidrune' in job
 	assert 'environment: production' in job and 'contents: write' in job
 	assert 'checkin-session-state-${{ github.repository }}' in text
