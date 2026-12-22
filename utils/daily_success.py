@@ -13,6 +13,12 @@ import httpx
 
 STATE_PATH = 'checkin-state/daily-success.json'
 MISSING_STATE = object()
+# Sites whose check-in day resets after Asia/Shanghai 00:00 (local hour).
+PROVIDER_RESET_HOURS = {
+	'anyrouter': 8,  # UTC 00:00
+	'laomo': 8,  # UTC 00:00
+	'chatflowsai': 12,  # Asia/Shanghai 12:00
+}
 
 
 class DailyStateError(RuntimeError):
@@ -21,7 +27,9 @@ class DailyStateError(RuntimeError):
 
 class DailySuccessState:
 	def __init__(self, day: str, path: str, *, token='', repository='', client=None):
-		self.day = day
+		match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}):\d{2}(?::\d{2})?)?', day)
+		self.day = match.group(1) if match else day
+		self.hour = int(match.group(2)) if match and match.group(2) is not None else None
 		self.path = Path(path)
 		self.confirmed: set[str] = set()
 		self.dirty = False
@@ -91,7 +99,7 @@ class DailySuccessState:
 			raise DailyStateError('Cannot read daily success state; refusing a full replay') from None
 
 	@staticmethod
-	def account_key(account, index):
+	def account_key(account, index, *, hour: int | None = None):
 		identity = [
 			account.provider,
 			account.get_display_name(index),
@@ -99,13 +107,16 @@ class DailySuccessState:
 			account.username,
 			account.email,
 		]
+		reset_hour = PROVIDER_RESET_HOURS.get((account.provider or '').strip().lower(), 0)
+		if reset_hour and hour is not None:
+			identity.append('before_reset' if hour < reset_hour else 'after_reset')
 		return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 
 	def contains(self, account, index):
-		return self.account_key(account, index) in self.confirmed
+		return self.account_key(account, index, hour=self.hour) in self.confirmed
 
 	def mark_success(self, account, index):
-		self.confirmed.add(self.account_key(account, index))
+		self.confirmed.add(self.account_key(account, index, hour=self.hour))
 		self.dirty = True
 		self._save_local()
 

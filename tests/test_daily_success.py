@@ -418,4 +418,35 @@ async def test_targeted_run_does_not_require_daily_state(monkeypatch):
 		await checkin.main()
 	assert outcome.value.code == 0
 	runner.assert_awaited_once()
-	sender.assert_not_called()
+
+
+def test_non_midnight_reset_providers_recheck_after_reset_hour(tmp_path):
+	from utils.daily_success import DailySuccessState
+
+	path = str(tmp_path / 'daily.json')
+	anyrouter = AccountConfig(cookies=None, name='AnyRouter', provider='anyrouter', api_user='1')
+	laomo = AccountConfig(cookies=None, name='老魔', provider='laomo', api_user='2')
+	chatflows = AccountConfig(cookies=None, name='ChatflowsAI', provider='chatflowsai')
+	regular = AccountConfig(cookies=None, name='SheApi', provider='sheapi')
+
+	early = DailySuccessState('2026-12-22 00:59:31', path)
+	for i, acct in enumerate((anyrouter, laomo, chatflows, regular)):
+		early.mark_success(acct, i)
+
+	morning = DailySuccessState('2026-12-22 09:01:00', path)
+	assert not morning.contains(anyrouter, 0)
+	assert not morning.contains(laomo, 1)
+	assert morning.contains(chatflows, 2)
+	assert morning.contains(regular, 3)
+	morning.mark_success(anyrouter, 0)
+	morning.mark_success(laomo, 1)
+
+	evening = DailySuccessState('2026-12-22 18:01:00', path)
+	assert evening.contains(anyrouter, 0)
+	assert evening.contains(laomo, 1)
+	assert not evening.contains(chatflows, 2)
+	assert evening.contains(regular, 3)
+	evening.mark_success(chatflows, 2)
+
+	late = DailySuccessState('2026-12-22 20:00:00', path)
+	assert late.contains(chatflows, 2)

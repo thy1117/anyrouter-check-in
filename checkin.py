@@ -3870,7 +3870,7 @@ async def main():
 			sys.exit(1)
 
 	last_balance_hash = load_balance_hash()
-	daily_state = None if target_accounts_env else create_daily_success_state(format_check_in_time()[:10])
+	daily_state = None if target_accounts_env else create_daily_success_state(format_check_in_time())
 	skipped_count = 0
 	state_failed = False
 	stop_after_state_failure = False

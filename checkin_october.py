@@ -179,7 +179,7 @@ async def main() -> None:
 	print(f'[INFO] Found {len(accounts)} account configurations')
 
 	target_accounts_env = os.getenv('CHECKIN_TARGET_ACCOUNTS', '').strip()
-	daily_state = None if target_accounts_env else create_daily_success_state(october.format_check_in_time()[:10])
+	daily_state = None if target_accounts_env else create_daily_success_state(october.format_check_in_time())
 	last_balance_hash = october.load_balance_hash()
 
 	round_success_count = 0
