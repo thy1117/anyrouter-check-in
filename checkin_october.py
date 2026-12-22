@@ -184,8 +184,8 @@ async def main() -> None:
 
 	round_success_count = 0
 	attempted_count = 0
+	skipped_count = 0
 	total_count = len(accounts)
-	skipped_items: list[str] = []
 	notification_content: list[str] = []
 	check_in_success_items: list[dict[str, str]] = []
 	current_balances: dict[str, dict[str, float]] = {}
@@ -202,7 +202,7 @@ async def main() -> None:
 			provider_account_counts[account.provider] = provider_account_index + 1
 			if daily_state and daily_state.contains(account, i):
 				print(f'[SKIP] {account_name}: Confirmed successful today; no account request')
-				skipped_items.append(account_name)
+				skipped_count += 1
 				continue
 
 			attempted_count += 1
@@ -289,7 +289,6 @@ async def main() -> None:
 			finally:
 				daily_state.close()
 
-	skipped_count = len(skipped_items)
 	success_count = skipped_count + round_success_count
 	failed_count = attempted_count - round_success_count
 
@@ -308,9 +307,9 @@ async def main() -> None:
 		october.save_balance_hash(current_balance_hash)
 
 	notify_every_run = october.should_notify_every_run()
-	if notify_every_run and not need_notify:
+	if notify_every_run and not need_notify and attempted_count:
 		print('[NOTIFY] No failures or balance changes, but every-run notification is enabled')
-	need_notify = need_notify or notify_every_run
+	need_notify = (need_notify or notify_every_run) and (attempted_count > 0 or state_failed)
 
 	if need_notify:
 		if failed_count == 0 and not state_failed:
@@ -363,14 +362,6 @@ async def main() -> None:
 		]
 		if balance_lines:
 			summary.extend(['', '💰 余额明细', '\n'.join(balance_lines)])
-		if skipped_items:
-			summary.extend(
-				[
-					'',
-					'⏭️ 今日此前已跳过',
-					*(f'⏭️ {name} · 今日此前已成功，已跳过' for name in skipped_items),
-				]
-			)
 
 		notify_content = '\n'.join(summary)
 		screenshot_paths = october.take_pending_screenshots() if october.is_debug_enabled() else []

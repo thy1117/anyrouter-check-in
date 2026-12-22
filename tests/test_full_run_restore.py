@@ -63,13 +63,15 @@ def test_full_dispatch_uses_october_entrypoint_with_legacy_muse_input(legacy_inp
 
 
 @pytest.mark.asyncio
-async def test_production_runs_skip_confirmed_accounts_and_report_every_round(monkeypatch, tmp_path, capsys):
+async def test_production_runs_skip_confirmed_accounts_and_notify_each_active_round(monkeypatch, tmp_path):
 	workflow = yaml.safe_load((ROOT / '.github/workflows/checkin.yml').read_text())
 	production_env = workflow['jobs']['checkin']['env']
 	assert production_env['CHECKIN_DAILY_STATE_FILE'] == 'checkin-state/daily-success.json'
 	assert production_env['CHECKIN_STATE_GITHUB_TOKEN'] == '${{ github.token }}'
+	assert 'CHECKIN_DISABLE_NOTIFICATIONS' not in production_env
 	accounts = [AccountConfig(cookies=None, provider='test', name=f'test-{i}') for i in range(3)]
 	state_file = tmp_path / 'daily-success.json'
+	monkeypatch.delenv('CHECKIN_DISABLE_NOTIFICATIONS', raising=False)
 	for key, value in production_env.items():
 		if isinstance(value, bool):
 			monkeypatch.setenv(key, str(value).lower())
@@ -104,22 +106,22 @@ async def test_production_runs_skip_confirmed_accounts_and_report_every_round(mo
 	after = {'success': True, 'quota': 10.25, 'used_quota': 0.0}
 	failed = {'check_in_error': '验证码未完成，签到未提交'}
 
-	# Round 1: test-0 succeeds, test-1 and test-2 fail.
+	# Round 1: test-0 succeeds, test-1 and test-2 fail; all three are notified.
 	runner = AsyncMock(side_effect=[(True, before, after), (False, None, failed), (False, None, failed)])
 	monkeypatch.setattr(checkin_october.october, 'check_in_account', runner)
-	capsys.readouterr()
 	with pytest.raises(SystemExit) as r1:
 		await checkin_october.october.main()
 	assert r1.value.code == 1
 	assert runner.await_count == 3
-	out1 = capsys.readouterr().out
-	assert '签到结果：1/3 成功' in out1
-	assert '今日此前已成功' not in out1
-	assert 'External push notifications disabled by CHECKIN_DISABLE_NOTIFICATIONS' in out1
 	saver.assert_called_once()
-	sender.assert_not_called()
+	sender.assert_called_once()
+	msg1 = sender.call_args.args[1]
+	assert '签到结果：1/3 成功' in msg1
+	assert '今日此前已成功' not in msg1
+	assert 'test-0' in msg1 and 'test-1' in msg1 and 'test-2' in msg1
 
-	# Round 2: test-0 is skipped; test-1 succeeds, test-2 fails.
+	# Round 2: test-0 is skipped and omitted from notification; test-1 succeeds, test-2 fails.
+	sender.reset_mock()
 	monkeypatch.setattr(checkin_october.october, 'format_check_in_time', lambda: '2026-12-14 09:09:00')
 	runner.reset_mock(side_effect=True)
 	runner.side_effect = [(True, before, after), (False, None, failed)]
@@ -128,13 +130,17 @@ async def test_production_runs_skip_confirmed_accounts_and_report_every_round(mo
 	assert r2.value.code == 1
 	assert [call.args[0].name for call in runner.await_args_list] == ['test-1', 'test-2']
 	assert [call.kwargs['provider_account_index'] for call in runner.await_args_list] == [1, 2]
-	out2 = capsys.readouterr().out
-	assert '签到结果：1/2 成功' in out2
-	assert '⏭️ 今日此前已成功：1 个；本次执行：2 个' in out2
-	assert '⏭️ test-0 · 今日此前已成功，已跳过' in out2
+	sender.assert_called_once()
+	msg2 = sender.call_args.args[1]
+	assert '签到结果：1/2 成功' in msg2
+	assert '⏭️ 今日此前已成功：1 个；本次执行：2 个' in msg2
+	assert 'test-1' in msg2 and 'test-2' in msg2
+	assert 'test-0' not in msg2
+	assert '今日此前已跳过' not in msg2
 	assert saver.call_count == 1  # Partial round does not overwrite full balance hash.
 
-	# Round 3: test-0 and test-1 are skipped; test-2 succeeds.
+	# Round 3: test-0 and test-1 are skipped and omitted from notification; test-2 succeeds.
+	sender.reset_mock()
 	monkeypatch.setattr(checkin_october.october, 'format_check_in_time', lambda: '2026-12-14 18:08:00')
 	runner.reset_mock(side_effect=True)
 	runner.side_effect = [(True, before, after)]
@@ -142,23 +148,21 @@ async def test_production_runs_skip_confirmed_accounts_and_report_every_round(mo
 		await checkin_october.october.main()
 	assert r3.value.code == 0
 	assert [call.args[0].name for call in runner.await_args_list] == ['test-2']
-	out3 = capsys.readouterr().out
-	assert '签到结果：1/1 成功' in out3
-	assert '⏭️ 今日此前已成功：2 个；本次执行：1 个' in out3
-	assert '⏭️ test-0 · 今日此前已成功，已跳过' in out3
-	assert '⏭️ test-1 · 今日此前已成功，已跳过' in out3
+	sender.assert_called_once()
+	msg3 = sender.call_args.args[1]
+	assert '签到结果：1/1 成功' in msg3
+	assert '⏭️ 今日此前已成功：2 个；本次执行：1 个' in msg3
+	assert 'test-2' in msg3
+	assert 'test-0' not in msg3 and 'test-1' not in msg3
+	assert '今日此前已跳过' not in msg3
 
-	# Subsequent same-day run with 0 remaining accounts still emits a complete report and exits 0.
+	# Subsequent same-day run with 0 remaining accounts stays silent and exits 0.
+	sender.reset_mock()
 	runner.reset_mock(side_effect=True)
 	with pytest.raises(SystemExit) as r4:
 		await checkin_october.october.main()
 	assert r4.value.code == 0
 	runner.assert_not_awaited()
-	out4 = capsys.readouterr().out
-	assert '✅ 签到结果：0/0 成功' in out4
-	assert '⏭️ 今日此前已成功：3 个；本次执行：0 个' in out4
-	for name in ('test-0', 'test-1', 'test-2'):
-		assert f'⏭️ {name} · 今日此前已成功，已跳过' in out4
 	sender.assert_not_called()
 
 
