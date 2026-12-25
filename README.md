@@ -309,7 +309,7 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 
 ### Sidrune 福利签到
 
-内置 `sidrune` Provider 使用 `https://sidrune.ai/welfare` 的网页登录令牌。当前保留 `Sidrune-dodo`、`Sidrune-tthxyc`，分别保存在 `production` Environment Secret `EXTRA_ACCOUNTS_67`、`EXTRA_ACCOUNTS_68`：
+内置 `sidrune` Provider 使用 `https://sidrune.ai/welfare` 的网页登录令牌。当前保留 `Sidrune-dodo`、`Sidrune-tthxyc`，分别保存在 `production` Environment Secret `EXTRA_ACCOUNTS_67`、`EXTRA_ACCOUNTS_68`；`Sidrune-github2` 于 2026-12-25 追加，保存在 `EXTRA_ACCOUNTS_167`（仅走常规签到，不属于 `sidrune_exchange_only`）：
 
 ```json
 [
