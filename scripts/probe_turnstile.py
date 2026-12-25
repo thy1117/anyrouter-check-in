@@ -54,7 +54,7 @@ async def _wait_without_click(page, site_key: str, timeout_ms: int) -> tuple[str
 
 async def probe(name: str, url: str, site_key: str, click: bool) -> dict:
 	settings = load_browser_login_settings(f'probe-{name}', 'probe', persist_profile=False)
-	context = await launch_login_context(settings, use_proxy=False)
+	context = await launch_login_context(settings, use_proxy=True)
 	page = await context.new_page()
 	await prepare_browser_page(page)
 	result: dict = {'name': name, 'click': click}
