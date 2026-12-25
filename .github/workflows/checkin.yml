@@ -88,7 +88,7 @@ jobs:
       id: cloakbrowser-cache
       with:
         path: ~/.cloakbrowser
-        key: ${{ runner.os }}-cloakbrowser-v1
+        key: ${{ runner.os }}-cloakbrowser-v2
         restore-keys: |
           ${{ runner.os }}-cloakbrowser-
 
@@ -320,7 +320,7 @@ jobs:
     - uses: actions/cache@v5
       with:
         path: ~/.cloakbrowser
-        key: ${{ runner.os }}-cloakbrowser-v1
+        key: ${{ runner.os }}-cloakbrowser-v2
     - name: Install browser
       run: uv run python -m cloakbrowser install
     - name: Read exactly three Nianhua account statuses
