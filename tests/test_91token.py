@@ -164,6 +164,7 @@ def run_91token_http_only(monkeypatch):
 		'launch_login_context',
 		'run_gorouter_check_in_in_page',
 		'solve_turnstile_in_page',
+		'solve_aliyun_captcha_in_page',
 	):
 		monkeypatch.setattr(checkin, name, forbid_browser)
 
@@ -439,64 +440,177 @@ async def test_91token_invalid_public_settings_stop_before_credentials(run_91tok
 	assert '验证配置不可用' in after['check_in_error']
 
 
-@pytest.mark.parametrize(
-	('settings', 'stage'),
-	[
-		(
-			{'captcha_provider': 'aliyun', 'aliyun_captcha_enabled': True, 'checkin_captcha_required': True},
-			'登录和签到',
+ALIYUN_STATUS = {
+	'captcha_provider': 'aliyun',
+	'aliyun_captcha_enabled': True,
+	'aliyun_captcha_encrypted': True,
+	'aliyun_captcha_prefix': '1k7c6s',
+	'aliyun_captcha_region': 'cn',
+	'aliyun_captcha_scene_id': '15b85ysh',
+	'aliyun_captcha_checkin_scene_id': 'c7g6603h',
+	'login_captcha_required': True,
+	'checkin_captcha_required': True,
+}
+
+
+def _page_json(data, *, success=True):
+	return 200, json.dumps({'success': success, 'data': data})
+
+
+@pytest.fixture
+def run_91token_aliyun(monkeypatch):
+	monkeypatch.delenv('CHECKIN_91TOKEN_LOGINS', raising=False)
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setenv('CHECKIN_91TOKEN_LOGINS', json.dumps(LOGIN_SECRET))
+	monkeypatch.setattr(checkin, '_PROXY_ALLOCATOR', None)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
+
+	class FixedDatetime(datetime):
+		@classmethod
+		def now(cls, tz=None):
+			return cls(2026, 10, 31, 16, 15, tzinfo=UTC).astimezone(tz)
+
+	monkeypatch.setattr(checkin, 'datetime', FixedDatetime)
+	page = type('Page', (), {'goto': AsyncMock()})()
+	context = type('Context', (), {'new_page': AsyncMock(return_value=page), 'close': AsyncMock()})()
+	monkeypatch.setattr(checkin, 'launch_login_context', AsyncMock(return_value=context))
+	monkeypatch.setattr(
+		checkin, 'load_browser_login_settings', lambda *a, **kw: type('S', (), {'wait_timeout_ms': 1000})()
+	)
+	monkeypatch.setattr(checkin, 'prepare_browser_page', AsyncMock())
+	monkeypatch.setattr(checkin, 'wait_for_waf_ready', AsyncMock())
+	monkeypatch.setattr(checkin, 'reset_aliyun_captcha_in_page', AsyncMock())
+	solve = AsyncMock(side_effect=[('login-aliyun-token', None), ('checkin-aliyun-token', None)])
+	monkeypatch.setattr(checkin, 'solve_aliyun_captcha_in_page', solve)
+
+	status_client = httpx.AsyncClient
+	status_settings = dict(ALIYUN_STATUS)
+
+	def make_client(**kwargs):
+		assert kwargs.pop('proxy', None) == 'http://127.0.0.1:7890'
+
+		def handle(request):
+			assert request.method == 'GET' and request.url.path == '/api/status'
+			return _login_settings_response(**status_settings)
+
+		return status_client(transport=httpx.MockTransport(handle), **kwargs)
+
+	monkeypatch.setattr(httpx, 'AsyncClient', make_client)
+	account = AccountConfig.from_dict(HTTP_ONLY_ACCOUNT, 0)
+	provider = AppConfig.load_from_env().providers['91token']
+	return account, provider, page, context, solve, status_settings
+
+
+async def test_91token_aliyun_solves_separate_login_and_checkin_sliders(monkeypatch, run_91token_aliyun, capsys):
+	account, provider, _page, context, solve, _status = run_91token_aliyun
+	responses = [
+		_page_json({'encrypted_scene_id': 'login-scene', 'scene_id': '15b85ysh'}),
+		_page_json(
+			{
+				'access_token': 'test-dashboard-access',
+				'access_expires_at': 9_999_999_999,
+				'session': {'sid': 'test-dashboard-sid'},
+				'user': {'id': 90001, 'username': 'thy1126'},
+			}
 		),
-		({'aliyun_captcha_enabled': True, 'checkin_captcha_required': False}, '登录'),
-	],
-)
-async def test_91token_aliyun_login_stops_before_credentials(run_91token_http_only, settings, stage):
-	success, before, after = await run_91token_http_only(
-		('GET', '/api/status', _login_settings_response(**settings)), logins=LOGIN_SECRET, use_account_entrypoint=True
-	)
-	assert not success and before is None
-	assert after['check_in_phase'] == 'not_submitted'
-	assert after['check_in_submitted'] is False
-	assert f'{stage}需阿里云滑块验证' in after['check_in_error']
-	assert 'https://91token.com/profile' in after['check_in_error']
+		_page_json({'id': 90001, 'quota': 500000}),
+		_page_json({'stats': {'checked_in_today': False}}),
+		_page_json({'encrypted_scene_id': 'checkin-scene', 'scene_id': 'c7g6603h'}),
+		(200, json.dumps({'success': True})),
+		_page_json({'stats': {'checked_in_today': True}}),
+		_page_json({'id': 90001, 'quota': 500000}),
+		(200, json.dumps({'success': True})),
+	]
+	request = AsyncMock(side_effect=responses)
+	monkeypatch.setattr(checkin, 'request_in_page', request)
 
+	success, before, after = await checkin.run_91token_check_in(account, provider)
 
-@pytest.mark.parametrize('checked_today', [False, True])
-@pytest.mark.parametrize('password_login', [False, True])
-async def test_91token_aliyun_reward_checks_status_before_manual_handoff(
-	run_91token_http_only, checked_today, password_login
-):
-	settings = _login_settings_response(
-		captcha_provider='aliyun', login_captcha_required=not password_login, checkin_captcha_required=True
-	)
-	requests = [('GET', '/api/status', settings)]
-	if password_login:
-		requests.append(('POST', LOGIN_PATH, _login_response()))
-	requests.append(('GET', PROFILE_PATH, _profile_response()))
-	requests.append(('GET', CHECKIN_STATUS_PATH, _status_response(checked_today)))
-	if password_login:
-		requests.append(_logout_request())
-	success, before, after = await run_91token_http_only(*requests, logins=LOGIN_SECRET if password_login else None)
-	assert success is checked_today
+	assert success is True
 	assert before['success'] is True
-	assert after['check_in_submitted'] is False
-	if checked_today:
-		assert after['checked_in_today'] is True
-	else:
-		assert after['check_in_phase'] == 'not_submitted'
-		assert '签到需阿里云滑块验证' in after['check_in_error']
-		assert 'https://91token.com/profile' in after['check_in_error']
+	assert after['check_in_phase'] == 'confirmed'
+	assert after['checked_in_today'] is True
+	assert solve.await_count == 2
+	assert solve.await_args_list[0].kwargs['scene_id'] == '15b85ysh'
+	assert solve.await_args_list[1].kwargs['scene_id'] == 'c7g6603h'
+	posts = [call for call in request.await_args_list if call.kwargs.get('method') == 'POST']
+	assert posts[0].args[1] == LOGIN_PATH
+	assert posts[0].kwargs['headers']['X-Captcha-Token'] == 'login-aliyun-token'
+	assert posts[1].args[1] == CHECKIN_PATH
+	assert posts[1].kwargs['headers']['X-Captcha-Token'] == 'checkin-aliyun-token'
+	assert 'login-aliyun-token' not in capsys.readouterr().out
+	context.close.assert_awaited_once()
 
 
-@pytest.mark.parametrize('settings', [{}, {'checkin_captcha_required': False}])
-async def test_91token_aliyun_never_falls_back_to_legacy_puzzle(run_91token_http_only, settings):
-	success, _, after = await run_91token_http_only(
-		('GET', '/api/status', _login_settings_response(captcha_provider='aliyun', **settings)),
-		('GET', PROFILE_PATH, _profile_response()),
-		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
+async def test_91token_aliyun_skips_checkin_slider_when_already_checked_in(monkeypatch, run_91token_aliyun):
+	account, provider, _page, context, solve, _status = run_91token_aliyun
+	solve.side_effect = [('login-aliyun-token', None)]
+	request = AsyncMock(
+		side_effect=[
+			_page_json({'encrypted_scene_id': 'login-scene', 'scene_id': '15b85ysh'}),
+			_page_json(
+				{
+					'access_token': 'test-dashboard-access',
+					'access_expires_at': 9_999_999_999,
+					'session': {'sid': 'test-dashboard-sid'},
+					'user': {'id': 90001, 'username': 'thy1126'},
+				}
+			),
+			_page_json({'id': 90001, 'quota': 500000}),
+			_page_json({'stats': {'checked_in_today': True}}),
+			(200, json.dumps({'success': True})),
+		]
 	)
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is True
+	assert after['check_in_submitted'] is False
+	assert solve.await_count == 1
+	assert all(call.args[1] != CHECKIN_PATH or call.kwargs.get('method') != 'POST' for call in request.await_args_list)
+	context.close.assert_awaited_once()
+
+
+async def test_91token_aliyun_failed_slider_never_submits_login_or_checkin(monkeypatch, run_91token_aliyun):
+	account, provider, _page, context, solve, _status = run_91token_aliyun
+	solve.side_effect = [(None, 'Aliyun captcha failed - refresh required')] * 3
+	request = AsyncMock(return_value=_page_json({'encrypted_scene_id': 'login-scene', 'scene_id': '15b85ysh'}))
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is False
+	assert after['check_in_submitted'] is False
+	assert 'Aliyun captcha incomplete' in after['check_in_error']
+	assert all(
+		call.kwargs.get('method') != 'POST' or call.args[1] == '/api/captcha/aliyun/scene'
+		for call in request.await_args_list
+	)
+	context.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize('settings', [{'checkin_captcha_required': None}, {'checkin_captcha_required': False}])
+async def test_91token_aliyun_never_falls_back_to_legacy_puzzle(monkeypatch, run_91token_aliyun, settings):
+	account, provider, _page, context, solve, status_settings = run_91token_aliyun
+	status_settings.update({'login_captcha_required': False, **settings})
+	monkeypatch.delenv('CHECKIN_91TOKEN_LOGINS', raising=False)
+	request = AsyncMock(
+		side_effect=[
+			_page_json({'id': 90001, 'quota': 500000}),
+			_page_json({'stats': {'checked_in_today': False}}),
+		]
+	)
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
 	assert not success and not after['check_in_submitted']
 	assert '签到未提交' in after['check_in_error']
-	assert '需阿里云滑块验证' not in after['check_in_error']
+	solve.assert_not_awaited()
+	context.close.assert_awaited_once()
 
 
 @pytest.mark.parametrize('data', [None, {'two_factor_required': True}])

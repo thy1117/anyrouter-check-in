@@ -389,15 +389,15 @@ Zero.cat（`https://zero.cat/profile`）使用 NewAPI 的个人访问令牌（`a
 | 91Token-1128 | 5289 | `EXTRA_ACCOUNTS_159`（`production` Environment Secret） |
 | 91Token-1129 | 5291 | `EXTRA_ACCOUNTS_160`（`production` Environment Secret） |
 
-脚本先读取 `/api/status`，分别判断登录和签到是否需要阿里云滑块验证。密码登录需要滑块时，脚本在提交密码前停止。仅签到需要滑块时，脚本先查询今日状态。若尚未签到，请在 [91Token 个人中心](https://91token.com/profile) 手动完成验证和签到。通知会注明需要验证的步骤和“签到未提交”。
+脚本先读取 `/api/status`。当前站点 `captcha_provider` 为 `aliyun` 时，登录和签到都走阿里云验证码 2.0 滑块：浏览器用与 GoRouter / Kapibala 相同的 CloakBrowser 会话，按官网参数自渲染嵌入式滑块并拖到末端，拿到 `captchaVerifyParam` 后在同一页面里提交。登录场景和签到场景使用不同的 Scene ID，验证码令牌不复用。验证参数必须由该浏览器会话提交，不能改用独立 HTTP 客户端。
 
-签到接口还要求有效的网页登录会话，个人访问令牌不能替代它。`CHECKIN_91TOKEN_LOGINS` Secret 按完整账号名映射 `username` 和 `password`，配置十个密码账号（1117～1127，跳过 1124）；1117 原使用 LinuxDO OAuth，设置本站密码后也使用相同登录流程。新增账号 `91Token-1128`、`91Token-1129` 直接在各自的 `EXTRA_ACCOUNTS_*` Secret 中提供 `username` 和 `password`。
+签到接口还要求有效的网页登录会话，个人访问令牌不能替代它。`CHECKIN_91TOKEN_LOGINS` Secret 按完整账号名映射 `username` 和 `password`，配置十个密码账号（1117～1127，跳过 1124）；1117 原使用 LinuxDO OAuth，设置本站密码后也使用相同登录流程。新增账号 `91Token-1128`、`91Token-1129` 直接在各自的 `EXTRA_ACCOUNTS_*` Secret 中提供 `username` 和 `password`。脚本读取公开登录设置，完成登录滑块后向 `/api/user/login` 登录；核对返回的用户 ID 和用户名后，使用新签发的 Bearer token 和 `X-Auth-Session` 访问签到接口。临时会话在流程结束后注销，密码和会话令牌不写入文件。
 
-以下流程适用于旧版拼图。脚本先读取公开登录设置，完成 `/api/captcha/login` 拼图验证，再向 `/api/user/login` 登录；核对返回的用户 ID 和用户名后，保留登录 Cookie，使用新签发的 Bearer token 和 `X-Auth-Session` 访问签到接口。临时会话在流程结束后注销，密码和会话令牌不写入文件。
+登录后读取 `/api/user/daily-reward?month=YYYY-MM`，已签到则跳过；未签到时再完成一次签到滑块，把新的验证参数通过 `X-Captcha-Token` 提交领奖。滑块失败会换新场景重试，最多 3 次；仍未完成则停止，不提交登录或签到。领奖最多提交一次，随后读取服务端的 `checked_in_today` 确认结果，再读取当前余额。
 
-登录后读取 `/api/user/daily-reward?month=YYYY-MM`，已签到则跳过；未签到时向 `/api/user/daily-reward/captcha` 获取独立的领奖拼图，用背景和透明拼块匹配横坐标，再提交至 `/api/user/daily-reward/captcha/verify`。验证返回的一次性令牌仅通过 `X-Captcha-Token` 请求头用于本账号的领奖请求，不与登录验证码令牌混用。
+若站点改回旧版拼图，脚本仍走原来的 HTTP 流程：完成 `/api/captcha/login` 拼图验证后登录，未签到时再解 `/api/user/daily-reward/captcha` 领奖拼图。高光、低纹理拼块在颜色匹配不明确时使用缺口轮廓匹配，仍拒绝重复缺口；每次获取验证码前等待 5 秒。拼图不明确、响应无效、验证失败（含 HTTP 429）或令牌过期时停止，不猜测重试。
 
-高光、低纹理拼块在颜色匹配不明确时使用缺口轮廓匹配，仍拒绝重复缺口；每次获取验证码前等待 5 秒，降低批量请求触发限流的概率。拼图不明确、响应无效、验证失败（含 HTTP 429）或令牌过期时停止，不猜测重试；领奖最多提交一次，随后读取服务端的 `checked_in_today` 确认结果，再读取当前余额。91Token 全程仍只使用 HTTP（不启动浏览器），并通过 Mihomo 代理池为每个账号分配实测互异的公网出口 IP；未提交签到时释放出口占用，遇到同 IP 当日已签到时将该出口标入 24 小时冷却。个人访问令牌仍仅保存在原有 GitHub Secret 中。
+91Token 通过 Mihomo 代理池为每个账号分配实测互异的公网出口 IP；未提交签到时释放出口占用，遇到同 IP 当日已签到时将该出口标入 24 小时冷却。个人访问令牌仍仅保存在原有 GitHub Secret 中。
 
 ### Kapibala
 
