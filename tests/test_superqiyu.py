@@ -18,9 +18,9 @@ def test_superqiyu_configuration_and_account_slot(monkeypatch):
 	assert provider.user_info_path == '/api/user/self'
 	assert provider.sign_in_path == provider.check_in_status_path == '/api/user/checkin'
 	assert provider.api_user_key == 'New-Api-User'
-	assert provider.checkin_turnstile and not provider.persist_profile
+	assert provider.checkin_turnstile and provider.persist_profile
 	assert provider.turnstile_site_key == '0x4AAAAAAFSF3WVv-F5gEfno'
-	assert provider.use_proxy is True
+	assert provider.use_proxy is False
 	for name in list(checkin.os.environ):
 		if name == 'ANYROUTER_ACCOUNTS' or name.startswith('EXTRA_ACCOUNTS'):
 			monkeypatch.delenv(name)

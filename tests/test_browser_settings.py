@@ -46,6 +46,7 @@ async def test_launch_login_context_uses_persistent_context_when_enabled(monkeyp
 	assert result is context
 	assert calls['profile_dir'] == str(settings.profile_dir)
 	assert 'args' not in calls['kwargs']
+	assert 'viewport' not in calls['kwargs']
 
 
 @pytest.mark.asyncio
@@ -132,4 +133,6 @@ async def test_launch_login_context_closes_browser_for_ephemeral_context(monkeyp
 	assert context.closed is True
 	assert browser.closed is True
 	assert 'args' not in browser.launch_kwargs
+	assert 'viewport' not in browser.launch_kwargs
+	assert 'viewport' not in browser.context_kwargs
 	assert not settings.profile_dir.exists()

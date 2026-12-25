@@ -235,10 +235,11 @@ class _EphemeralBrowserContext:
 async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: bool = False) -> BrowserContext:
 	_ensure_binary_path(settings)
 
+	# CloakBrowser headed launches must track the real window. An emulated
+	# 1920x1080 viewport makes innerWidth exceed the chrome-covered window.
 	launch_kwargs: dict = {
 		'headless': settings.headless,
 		'humanize': settings.humanize,
-		'viewport': {'width': 1920, 'height': 1080},
 	}
 	if settings.humanize:
 		launch_kwargs['human_preset'] = 'careful'
@@ -265,9 +266,8 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 
 	from cloakbrowser import launch_async
 
-	context_kwargs = {'viewport': launch_kwargs.pop('viewport')}
 	browser = await launch_async(**launch_kwargs)
-	context = await browser.new_context(**context_kwargs)
+	context = await browser.new_context()
 	return _EphemeralBrowserContext(context, browser)
 
 

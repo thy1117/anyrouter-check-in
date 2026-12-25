@@ -400,10 +400,10 @@ def test_laomo_provider_is_builtin(monkeypatch):
 	assert provider.user_info_path == '/api/user/self'
 	assert provider.auth_refresh_path == '/api/user/auth/refresh'
 	assert provider.api_user_key == 'New-Api-User'
-	assert provider.use_proxy is True
+	assert provider.use_proxy is False
 	assert provider.checkin_turnstile is True
 	assert provider.turnstile_site_key == '0x4AAAAAAD5FNNbWZboF0Wzx'
-	assert provider.persist_profile is False
+	assert provider.persist_profile is True
 
 
 def test_nhh123_provider_is_builtin(monkeypatch):
