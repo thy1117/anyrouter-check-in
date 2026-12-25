@@ -43,8 +43,8 @@ async def _wait_without_click(page, site_key: str, timeout_ms: int) -> tuple[str
 	from utils.browser import _TURNSTILE_POLL_JS, _TURNSTILE_RENDER_JS
 
 	await page.evaluate(_TURNSTILE_RENDER_JS, {'sitekey': site_key})
-	deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
-	while asyncio.get_event_loop().time() < deadline:
+	deadline = time.monotonic() + timeout_ms / 1000
+	while time.monotonic() < deadline:
 		state = await page.evaluate(_TURNSTILE_POLL_JS)
 		if state['token']:
 			return state['token'], None
