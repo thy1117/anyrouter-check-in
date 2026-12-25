@@ -851,6 +851,165 @@ async def reset_turnstile_in_page(page: Page) -> None:
 		debug_print(f'[WARN] Failed to clean up Turnstile widget: {str(exc)[:80]}')
 
 
+ALIYUN_CAPTCHA_TIMEOUT_MS = 45_000
+
+_ALIYUN_RENDER_JS = """
+async ({sceneId, prefix, region, encryptedSceneId}) => {
+	window.AliyunCaptchaConfig = {region, prefix};
+	if (!window.initAliyunCaptcha) {
+		await new Promise((resolve, reject) => {
+			const existing = document.getElementById('checkin-aliyun-sdk');
+			if (existing) {
+				existing.addEventListener('load', () => resolve());
+				existing.addEventListener('error', () => reject(new Error('Aliyun captcha script is unavailable')));
+				if (window.initAliyunCaptcha) resolve();
+				return;
+			}
+			const script = document.createElement('script');
+			script.id = 'checkin-aliyun-sdk';
+			script.src = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
+			script.async = true;
+			script.onload = () => resolve();
+			script.onerror = () => reject(new Error('Failed to load Aliyun captcha script'));
+			document.head.appendChild(script);
+		});
+	}
+	document.getElementById('checkin-aliyun-host')?.remove();
+	const host = document.createElement('div');
+	host.id = 'checkin-aliyun-host';
+	host.style.cssText = 'position:fixed;left:24px;top:80px;z-index:2147483647;background:#fff;padding:8px;width:380px';
+	host.innerHTML = '<div id="checkin-aliyun-element"></div><button id="checkin-aliyun-button" type="button" style="display:none"></button>';
+	document.body.appendChild(host);
+	window.__checkinAliyun = {token: '', error: ''};
+	const options = {
+		SceneId: sceneId,
+		mode: 'embed',
+		element: '#checkin-aliyun-element',
+		button: '#checkin-aliyun-button',
+		success: (param) => {
+			window.__checkinAliyun.token = typeof param === 'string' ? param : JSON.stringify(param);
+		},
+		fail: () => { window.__checkinAliyun.error = 'failed'; },
+		onError: () => { window.__checkinAliyun.error = 'load'; },
+		slideStyle: {width: 360, height: 40},
+		language: 'cn',
+		timeout: 10000,
+	};
+	if (encryptedSceneId) options.EncryptedSceneId = encryptedSceneId;
+	const started = window.initAliyunCaptcha(options);
+	if (started && typeof started.then === 'function') await started;
+	return true;
+}
+"""
+
+_ALIYUN_POLL_JS = """
+() => {
+	const state = window.__checkinAliyun || {};
+	const host = document.getElementById('checkin-aliyun-host');
+	const text = host?.querySelector('#aliyunCaptcha-sliding-text')?.innerText || '';
+	const puzzle = !!(host?.querySelector('#aliyunCaptcha-puzzle, #aliyunCaptcha-img'));
+	const slider = host?.querySelector('#aliyunCaptcha-sliding-slider');
+	return {
+		token: state.token || '',
+		error: state.error || '',
+		text,
+		puzzle,
+		ready: !!(slider && slider.getBoundingClientRect().width > 0),
+	};
+}
+"""
+
+_ALIYUN_CLEANUP_JS = """
+() => {
+	document.getElementById('checkin-aliyun-host')?.remove();
+	window.__checkinAliyun = {token: '', error: ''};
+}
+"""
+
+
+async def reset_aliyun_captcha_in_page(page: Page) -> None:
+	try:
+		await page.evaluate(_ALIYUN_CLEANUP_JS)
+	except Exception as exc:
+		debug_print(f'[WARN] Failed to clean up Aliyun captcha widget: {str(exc)[:80]}')
+
+
+async def _drag_aliyun_slider(page: Page) -> None:
+	slider = page.locator('#checkin-aliyun-host #aliyunCaptcha-sliding-slider')
+	body = page.locator('#checkin-aliyun-host #aliyunCaptcha-sliding-body')
+	await slider.wait_for(state='visible', timeout=20_000)
+	await page.wait_for_timeout(800)
+	slider_box = await slider.bounding_box()
+	body_box = await body.bounding_box()
+	if not slider_box or not body_box:
+		raise RuntimeError('Aliyun slider is not visible')
+	start_x = slider_box['x'] + slider_box['width'] / 2
+	start_y = slider_box['y'] + slider_box['height'] / 2
+	end_x = body_box['x'] + body_box['width'] - slider_box['width'] / 2 + 3
+	await page.mouse.move(start_x, start_y, steps=12)
+	await page.wait_for_timeout(120)
+	await page.mouse.down()
+	await page.mouse.move(end_x, start_y, steps=24)
+	await page.wait_for_timeout(80)
+	await page.mouse.up()
+
+
+async def solve_aliyun_captcha_in_page(
+	page: Page,
+	*,
+	scene_id: str,
+	prefix: str,
+	region: str = 'cn',
+	encrypted_scene_id: str = '',
+	timeout_ms: int = ALIYUN_CAPTCHA_TIMEOUT_MS,
+) -> tuple[str | None, str | None]:
+	"""在当前页自渲染阿里云滑块并拖到末端，返回 (captchaVerifyParam, error)。
+
+	91Token 的登录和签到都走 Aliyun Captcha 2.0 嵌入式滑块。验证参数必须在同一
+	浏览器会话里提交，换 HTTP 客户端会得到 Captcha verification failed。
+	站点当前场景是“拖到最右边”，不是缺口拼图。
+	"""
+	if not scene_id or not prefix:
+		return None, 'Aliyun captcha scene or prefix is missing'
+	if region not in ('cn', 'sgp'):
+		return None, 'Aliyun captcha region is invalid'
+	try:
+		await page.evaluate(
+			_ALIYUN_RENDER_JS,
+			{
+				'sceneId': scene_id,
+				'prefix': prefix,
+				'region': region,
+				'encryptedSceneId': encrypted_scene_id,
+			},
+		)
+	except Exception as exc:
+		await reset_aliyun_captcha_in_page(page)
+		return None, f'Aliyun captcha render failed - {str(exc)[:80]}'
+
+	deadline = time.monotonic() + timeout_ms / 1000
+	dragged = False
+	while time.monotonic() < deadline:
+		state = await page.evaluate(_ALIYUN_POLL_JS)
+		if state['token']:
+			return state['token'], None
+		if state['puzzle']:
+			await reset_aliyun_captcha_in_page(page)
+			return None, 'Aliyun puzzle captcha is not supported'
+		if state['error']:
+			return None, f'Aliyun captcha failed - {state["error"][:80]}'
+		if '失败' in state['text']:
+			return None, 'Aliyun captcha failed - refresh required'
+		if state['ready'] and not dragged:
+			try:
+				await _drag_aliyun_slider(page)
+			except Exception as exc:
+				return None, f'Aliyun slider drag failed - {str(exc)[:80]}'
+			dragged = True
+		await asyncio.sleep(0.3)
+	return None, 'Aliyun captcha timed out'
+
+
 async def wait_for_cookies(
 	page: Page,
 	cookie_names: list[str],

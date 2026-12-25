@@ -37,8 +37,10 @@ from utils.browser import (
 	prepare_browser_page,
 	read_auth_session,
 	request_in_page,
+	reset_aliyun_captcha_in_page,
 	reset_turnstile_in_page,
 	save_login_screenshot,
+	solve_aliyun_captcha_in_page,
 	solve_turnstile_in_page,
 	take_pending_screenshots,
 	verify_browser_login,
@@ -2831,7 +2833,7 @@ def resolve_account_proxy_node(account: AccountConfig, provider_config, provider
 	)
 
 
-def _parse_91token_http_response(response: httpx.Response) -> dict | None:
+def _parse_91token_http_response(response) -> dict | None:
 	if response.status_code != 200 or response.headers.get('cf-mitigated', '').strip().lower() == 'challenge':
 		return None
 	try:
@@ -2865,10 +2867,100 @@ def _91token_rejection_reason(response: httpx.Response) -> str:
 		('Check-in failed: quota update error', '签到失败：更新额度出错'),
 		('Check-in failed, please try again later', '签到失败，请稍后重试'),
 		('Turnstile token is empty', '请在官网完成网页验证'),
+		('Captcha token is empty', '请在官网完成网页验证'),
+		('Captcha verification failed, please refresh and try again!', '验证码校验失败，请刷新后重试'),
 	):
 		if message in (english, chinese):
 			return chinese
 	return '站点拒绝了请求，请在官网查看提示'
+
+
+class _91TokenPageResponse:
+	def __init__(self, status_code: int, body: str):
+		self.status_code = status_code
+		self._body = body
+		self.headers: dict[str, str] = {}
+
+	def json(self):
+		return json.loads(self._body)
+
+
+class _91TokenPageClient:
+	"""用页面内 fetch 提交 91Token 请求，保留阿里云验证参数绑定的浏览器会话。"""
+
+	def __init__(self, page):
+		self.page = page
+		self.headers = {'Accept': 'application/json'}
+
+	async def get(self, path: str, params: dict | None = None) -> _91TokenPageResponse:
+		url = f'{path}?{urlencode(params)}' if params else path
+		status, body = await request_in_page(self.page, url, headers=self.headers)
+		return _91TokenPageResponse(status, body)
+
+	async def post(self, path: str, headers: dict | None = None, json: dict | None = None) -> _91TokenPageResponse:
+		merged = {**self.headers, **(headers or {})}
+		if json is not None:
+			merged.setdefault('Content-Type', 'application/json')
+		status, body = await request_in_page(self.page, path, method='POST', headers=merged, json_body=json)
+		return _91TokenPageResponse(status, body)
+
+
+def _91token_aliyun_settings(config: dict, purpose: str) -> tuple[str, str, str]:
+	prefix = str(config.get('aliyun_captcha_prefix') or '').strip()
+	region = str(config.get('aliyun_captcha_region') or 'cn').strip().lower() or 'cn'
+	scene_key = 'aliyun_captcha_checkin_scene_id' if purpose == 'checkin' else 'aliyun_captcha_scene_id'
+	scene_id = str(config.get(scene_key) or config.get('aliyun_captcha_scene_id') or '').strip()
+	if not prefix or not scene_id or region not in ('cn', 'sgp'):
+		raise ValueError('91Token Aliyun captcha settings are invalid; no verification submitted')
+	return prefix, region, scene_id
+
+
+async def _91token_aliyun_captcha_token(page, purpose: str, config: dict) -> str:
+	prefix, region, scene_id = _91token_aliyun_settings(config, purpose)
+	encrypted_scene_id = ''
+	if config.get('aliyun_captcha_encrypted') is True:
+		status, body = await request_in_page(
+			page,
+			f'/api/captcha/aliyun/scene?purpose={purpose}',
+			headers={'Accept': 'application/json'},
+		)
+		payload = _parse_91token_http_response(_91TokenPageResponse(status, body))
+		data = payload.get('data') if payload is not None else None
+		if not isinstance(data, dict):
+			raise ValueError(f'91Token Aliyun captcha scene unavailable (HTTP {status})')
+		encrypted_scene_id = str(data.get('encrypted_scene_id') or '').strip()
+		scene_id = str(data.get('scene_id') or scene_id).strip() or scene_id
+		if not encrypted_scene_id:
+			raise ValueError('91Token Aliyun captcha encrypted scene is unavailable')
+	last_error = 'Aliyun captcha token was not obtained'
+	for attempt in range(1, 4):
+		token, error = await solve_aliyun_captcha_in_page(
+			page,
+			scene_id=scene_id,
+			prefix=prefix,
+			region=region,
+			encrypted_scene_id=encrypted_scene_id,
+		)
+		if isinstance(token, str) and re.fullmatch(r'[!-~]+', token):
+			mask_tokens(token)
+			await reset_aliyun_captcha_in_page(page)
+			return token
+		last_error = error or last_error
+		await reset_aliyun_captcha_in_page(page)
+		if attempt < 3:
+			print(f'[WARN] 91Token Aliyun captcha retry ({attempt}/3): {last_error}')
+			if config.get('aliyun_captcha_encrypted') is True:
+				status, body = await request_in_page(
+					page,
+					f'/api/captcha/aliyun/scene?purpose={purpose}',
+					headers={'Accept': 'application/json'},
+				)
+				payload = _parse_91token_http_response(_91TokenPageResponse(status, body))
+				data = payload.get('data') if payload is not None else None
+				if isinstance(data, dict) and data.get('encrypted_scene_id'):
+					encrypted_scene_id = str(data['encrypted_scene_id']).strip()
+					scene_id = str(data.get('scene_id') or scene_id).strip() or scene_id
+	raise ValueError(f'91Token Aliyun captcha incomplete ({last_error}); no check-in submitted')
 
 
 async def _91token_captcha_token(client: httpx.AsyncClient, path: str) -> str:
@@ -2924,7 +3016,7 @@ async def _91token_dashboard_logout(client: httpx.AsyncClient) -> None:
 
 
 async def _91token_dashboard_login(
-	client: httpx.AsyncClient, username: str, password: str, config: dict
+	client, username: str, password: str, config: dict, captcha_token: str | None = None
 ) -> tuple[str, str, dict]:
 	if config.get('password_login_enabled') is not True:
 		raise ValueError('91Token password login settings unavailable or login disabled; no login submitted')
@@ -2934,7 +3026,7 @@ async def _91token_dashboard_login(
 		raise ValueError('91Token login verification settings are invalid; no login submitted')
 	headers = {}
 	if config['login_captcha_required']:
-		headers['X-Captcha-Token'] = await _91token_captcha_token(client, '/api/captcha/login')
+		headers['X-Captcha-Token'] = captcha_token or await _91token_captcha_token(client, '/api/captcha/login')
 	response = await client.post('/api/user/login', headers=headers, json={'username': username, 'password': password})
 	payload = _parse_91token_http_response(response)
 	bundle = payload.get('data') if payload is not None else None
@@ -3053,27 +3145,29 @@ async def _run_91token_check_in_impl(
 		print(f'[INFO] {account.name or "91Token"}: HTTP client proxy enabled')
 	elif use_proxy:
 		return failed('91Token requires a proxy with a verified distinct exit IP')
+	context = None
 	try:
-		async with httpx.AsyncClient(**client_kwargs) as client:
-			payload = _parse_91token_http_response(await client.get('/api/status'))
+		async with httpx.AsyncClient(**client_kwargs) as status_client:
+			payload = _parse_91token_http_response(await status_client.get('/api/status'))
 			config = payload.get('data') if payload is not None else None
-			if not isinstance(config, dict) or not config:
-				return failed('91Token 验证配置不可用，签到未提交')
-			provider = str(config.get('captcha_provider') or '').strip().lower()
-			aliyun = provider == 'aliyun' or (not provider and config.get('aliyun_captcha_enabled') is True)
-			reward_requires_slider = aliyun and config.get('checkin_captcha_required') is True
-			manual_hint = '签到未提交。请在官网手动签到 https://91token.com/profile'
-			if password_login and aliyun and config.get('login_captcha_required') is True:
-				stage = '登录和签到' if reward_requires_slider else '登录'
-				return failed(f'{stage}需阿里云滑块验证，{manual_hint}')
+		if not isinstance(config, dict) or not config:
+			return failed('91Token 验证配置不可用，签到未提交')
+		provider = str(config.get('captcha_provider') or '').strip().lower()
+		aliyun = provider == 'aliyun' or (not provider and config.get('aliyun_captcha_enabled') is True)
+		reward_requires_captcha = aliyun and config.get('checkin_captcha_required') is True
 
+		async def run_with_client(client) -> tuple[bool, dict | None, dict | None]:
+			nonlocal before, submitted, phase, access_token
 			client.headers['New-Api-User'] = expected_id
 			session_id = None
 			try:
 				if password_login:
 					try:
+						login_token = None
+						if aliyun and config.get('login_captcha_required') is True:
+							login_token = await _91token_aliyun_captcha_token(client.page, 'login', config)
 						access_token, session_id, user = await _91token_dashboard_login(
-							client, username, password, config
+							client, username, password, config, captcha_token=login_token
 						)
 					except ValueError as exc:
 						return failed(f'91Token dashboard login: {exc}')
@@ -3122,13 +3216,14 @@ async def _run_91token_check_in_impl(
 					)
 				if checked_today:
 					return True, before, {**before, 'checked_in_today': True, 'check_in_submitted': False}
-				if reward_requires_slider:
-					return failed(f'签到需阿里云滑块验证，{manual_hint}')
-				if aliyun:
-					return failed(f'暂不支持当前签到配置，{manual_hint}')
 
 				try:
-					token = await _91token_captcha_token(client, f'{checkin_path}/captcha')
+					if aliyun:
+						if not reward_requires_captcha:
+							raise ValueError('暂不支持当前签到配置，签到未提交')
+						token = await _91token_aliyun_captcha_token(client.page, 'checkin', config)
+					else:
+						token = await _91token_captcha_token(client, f'{checkin_path}/captcha')
 				except ValueError as exc:
 					return failed(f'91Token reward verification: {exc}')
 				submitted = True
@@ -3178,8 +3273,26 @@ async def _run_91token_check_in_impl(
 			finally:
 				if session_id:
 					await _91token_dashboard_logout(client)
+
+		if aliyun:
+			settings = load_browser_login_settings(account.name or '91Token', '91token', persist_profile=False)
+			context = await launch_login_context(settings, use_proxy=use_proxy)
+			page = await context.new_page()
+			await prepare_browser_page(page)
+			await page.goto('https://91token.com/', wait_until='domcontentloaded', timeout=settings.wait_timeout_ms)
+			await wait_for_waf_ready(page, settings.wait_timeout_ms)
+			print(f'[INFO] {account.name or "91Token"}: Browser Aliyun captcha session enabled')
+			return await run_with_client(_91TokenPageClient(page))
+
+		async with httpx.AsyncClient(**client_kwargs) as client:
+			return await run_with_client(client)
 	except (httpx.HTTPError, ValueError, ZoneInfoNotFoundError):
 		return failed('91Token HTTP request failed')
+	except Exception as exc:
+		return failed(f'91Token browser request failed ({type(exc).__name__})')
+	finally:
+		if context is not None:
+			await context.close()
 
 
 class _RuachatError(ValueError):
