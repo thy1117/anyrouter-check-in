@@ -31,10 +31,8 @@ METRICS_JS = """() => ({
 
 CASES = [
 	('dummy-pass-laomo', 'https://api.2020111.xyz/', '1x00000000000000000000AA', True),
-	('justwoker', 'https://api.justwoker.icu/', '0x4AAAAAAEQ0v37GMr9cC_Kw', True),
 	('runtoken', 'https://www.runtoken.ai/', '0x4AAAAAAFuHCLnm9-4qcuku', True),
 	('laomo-click', 'https://api.2020111.xyz/', '0x4AAAAAAD5FNNbWZboF0Wzx', True),
-	('laomo-wait', 'https://api.2020111.xyz/', '0x4AAAAAAD5FNNbWZboF0Wzx', False),
 	('superqiyu-click', 'https://www.superqiyu.org/', '0x4AAAAAAFSF3WVv-F5gEfno', True),
 ]
 

@@ -45,7 +45,7 @@ async def test_launch_login_context_uses_persistent_context_when_enabled(monkeyp
 
 	assert result is context
 	assert calls['profile_dir'] == str(settings.profile_dir)
-	assert 'args' not in calls['kwargs']
+	assert '--window-size=1920,1080' in calls['kwargs']['args']
 	assert 'viewport' not in calls['kwargs']
 
 
@@ -74,6 +74,7 @@ async def test_vsllm_profile_uses_stable_fingerprint_per_account(monkeypatch, tm
 
 	fingerprints = []
 	for call in calls:
+		assert '--window-size=1920,1080' in call['kwargs']['args']
 		matching = [arg for arg in call['kwargs']['args'] if arg.startswith('--fingerprint=')]
 		assert len(matching) == 1
 		fingerprints.append(matching[0])
@@ -132,7 +133,7 @@ async def test_launch_login_context_closes_browser_for_ephemeral_context(monkeyp
 
 	assert context.closed is True
 	assert browser.closed is True
-	assert 'args' not in browser.launch_kwargs
+	assert '--window-size=1920,1080' in browser.launch_kwargs['args']
 	assert 'viewport' not in browser.launch_kwargs
 	assert 'viewport' not in browser.context_kwargs
 	assert not settings.profile_dir.exists()

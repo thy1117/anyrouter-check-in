@@ -235,11 +235,12 @@ class _EphemeralBrowserContext:
 async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: bool = False) -> BrowserContext:
 	_ensure_binary_path(settings)
 
-	# CloakBrowser headed launches must track the real window. An emulated
-	# 1920x1080 viewport makes innerWidth exceed the chrome-covered window.
+	# Chromium 146 does not auto-maximize, and an emulated viewport mismatches
+	# the real window. Size the OS window to the Xvfb screen instead.
 	launch_kwargs: dict = {
 		'headless': settings.headless,
 		'humanize': settings.humanize,
+		'args': ['--window-size=1920,1080'],
 	}
 	if settings.humanize:
 		launch_kwargs['human_preset'] = 'careful'
@@ -261,7 +262,7 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 		settings.profile_dir.mkdir(parents=True, exist_ok=True)
 		if settings.profile_dir.parent.name == 'vsllm':
 			seed = 10000 + zlib.crc32(str(settings.profile_dir).encode()) % 90000
-			launch_kwargs['args'] = [f'--fingerprint={seed}']
+			launch_kwargs['args'] = [*launch_kwargs['args'], f'--fingerprint={seed}']
 		return await launch_persistent_context_async(str(settings.profile_dir), **launch_kwargs)
 
 	from cloakbrowser import launch_async
