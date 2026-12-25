@@ -2833,7 +2833,7 @@ def resolve_account_proxy_node(account: AccountConfig, provider_config, provider
 	)
 
 
-def _parse_91token_http_response(response: httpx.Response) -> dict | None:
+def _parse_91token_http_response(response) -> dict | None:
 	if response.status_code != 200 or response.headers.get('cf-mitigated', '').strip().lower() == 'challenge':
 		return None
 	try:

@@ -529,6 +529,7 @@ async def test_91token_aliyun_solves_separate_login_and_checkin_sliders(monkeypa
 	success, before, after = await checkin.run_91token_check_in(account, provider)
 
 	assert success is True
+	assert before is not None and after is not None
 	assert before['success'] is True
 	assert after['check_in_phase'] == 'confirmed'
 	assert after['checked_in_today'] is True
@@ -568,6 +569,7 @@ async def test_91token_aliyun_skips_checkin_slider_when_already_checked_in(monke
 	success, _, after = await checkin.run_91token_check_in(account, provider)
 
 	assert success is True
+	assert after is not None
 	assert after['check_in_submitted'] is False
 	assert solve.await_count == 1
 	assert all(call.args[1] != CHECKIN_PATH or call.kwargs.get('method') != 'POST' for call in request.await_args_list)
@@ -583,6 +585,7 @@ async def test_91token_aliyun_failed_slider_never_submits_login_or_checkin(monke
 	success, _, after = await checkin.run_91token_check_in(account, provider)
 
 	assert success is False
+	assert after is not None
 	assert after['check_in_submitted'] is False
 	assert 'Aliyun captcha incomplete' in after['check_in_error']
 	assert all(
@@ -607,6 +610,7 @@ async def test_91token_aliyun_never_falls_back_to_legacy_puzzle(monkeypatch, run
 
 	success, _, after = await checkin.run_91token_check_in(account, provider)
 
+	assert after is not None
 	assert not success and not after['check_in_submitted']
 	assert '签到未提交' in after['check_in_error']
 	solve.assert_not_awaited()
