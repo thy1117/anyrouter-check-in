@@ -225,6 +225,12 @@ def run_91token_http_only(monkeypatch):
 		for request, (method, path, response) in zip(requests, expected_requests, strict=True):
 			assert request.method == method
 			assert str(request.url) == f'https://91token.com{path}'
+			if path == '/api/status':
+				assert 'Authorization' not in request.headers
+				assert 'New-Api-User' not in request.headers
+				assert 'X-Captcha-Token' not in request.headers
+				assert not request.content
+				continue
 			if logged_in:
 				assert request.headers['Authorization'] == 'Bearer test-dashboard-access'
 				assert request.headers['X-Auth-Session'] == 'test-dashboard-sid'
@@ -238,7 +244,8 @@ def run_91token_http_only(monkeypatch):
 			if request.method == 'POST' and request.url.path == CHECKIN_PATH:
 				assert request.headers['X-Captcha-Token'] == 'test-slider-token'
 			elif request.url.path == LOGIN_PATH:
-				assert request.headers.get('X-Captcha-Token') == 'test-login-captcha-token'
+				required = expected_requests[0][2].json()['data']['login_captcha_required']
+				assert request.headers.get('X-Captcha-Token') == ('test-login-captcha-token' if required else None)
 				assert json.loads(request.content) == LOGIN_CREDENTIALS
 				bundle = response.json().get('data', {})
 				if isinstance(bundle, dict) and bundle.get('access_token'):
@@ -424,6 +431,74 @@ async def test_password_login_unsupported_settings_never_send_password(run_91tok
 	assert after['check_in_submitted'] is False
 
 
+@pytest.mark.parametrize('data', [None, {}, []])
+async def test_91token_invalid_public_settings_stop_before_credentials(run_91token_http_only, data):
+	response = httpx.Response(200, json={'success': True, 'data': data})
+	success, _, after = await run_91token_http_only(('GET', '/api/status', response), logins=LOGIN_SECRET)
+	assert not success and not after['check_in_submitted']
+	assert '验证配置不可用' in after['check_in_error']
+
+
+@pytest.mark.parametrize(
+	('settings', 'stage'),
+	[
+		(
+			{'captcha_provider': 'aliyun', 'aliyun_captcha_enabled': True, 'checkin_captcha_required': True},
+			'登录和签到',
+		),
+		({'aliyun_captcha_enabled': True, 'checkin_captcha_required': False}, '登录'),
+	],
+)
+async def test_91token_aliyun_login_stops_before_credentials(run_91token_http_only, settings, stage):
+	success, before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response(**settings)), logins=LOGIN_SECRET, use_account_entrypoint=True
+	)
+	assert not success and before is None
+	assert after['check_in_phase'] == 'not_submitted'
+	assert after['check_in_submitted'] is False
+	assert f'{stage}需阿里云滑块验证' in after['check_in_error']
+	assert 'https://91token.com/profile' in after['check_in_error']
+
+
+@pytest.mark.parametrize('checked_today', [False, True])
+@pytest.mark.parametrize('password_login', [False, True])
+async def test_91token_aliyun_reward_checks_status_before_manual_handoff(
+	run_91token_http_only, checked_today, password_login
+):
+	settings = _login_settings_response(
+		captcha_provider='aliyun', login_captcha_required=not password_login, checkin_captcha_required=True
+	)
+	requests = [('GET', '/api/status', settings)]
+	if password_login:
+		requests.append(('POST', LOGIN_PATH, _login_response()))
+	requests.append(('GET', PROFILE_PATH, _profile_response()))
+	requests.append(('GET', CHECKIN_STATUS_PATH, _status_response(checked_today)))
+	if password_login:
+		requests.append(_logout_request())
+	success, before, after = await run_91token_http_only(*requests, logins=LOGIN_SECRET if password_login else None)
+	assert success is checked_today
+	assert before['success'] is True
+	assert after['check_in_submitted'] is False
+	if checked_today:
+		assert after['checked_in_today'] is True
+	else:
+		assert after['check_in_phase'] == 'not_submitted'
+		assert '签到需阿里云滑块验证' in after['check_in_error']
+		assert 'https://91token.com/profile' in after['check_in_error']
+
+
+@pytest.mark.parametrize('settings', [{}, {'checkin_captcha_required': False}])
+async def test_91token_aliyun_never_falls_back_to_legacy_puzzle(run_91token_http_only, settings):
+	success, _, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response(captcha_provider='aliyun', **settings)),
+		('GET', PROFILE_PATH, _profile_response()),
+		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
+	)
+	assert not success and not after['check_in_submitted']
+	assert '签到未提交' in after['check_in_error']
+	assert '需阿里云滑块验证' not in after['check_in_error']
+
+
 @pytest.mark.parametrize('data', [None, {'two_factor_required': True}])
 async def test_password_login_rejection_is_not_retried_or_leaked(run_91token_http_only, capsys, data):
 	success, _, after = await run_91token_http_only(
@@ -497,6 +572,7 @@ async def test_password_login_uncertain_reward_is_never_replayed(run_91token_htt
 
 async def test_login_secret_matches_complete_account_name_only(run_91token_http_only):
 	success, _, _ = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(True)),
 		logins={'91Token-112': LOGIN_CREDENTIALS},
@@ -520,7 +596,10 @@ def test_password_login_secret_is_wired_into_workflow():
 
 @pytest.mark.parametrize('user_id', [None, 90002], ids=['missing', 'different'])
 async def test_91token_http_only_requires_matching_profile_id(run_91token_http_only, user_id):
-	success, _before, after = await run_91token_http_only(('GET', PROFILE_PATH, _profile_response(user_id)))
+	success, _before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
+		('GET', PROFILE_PATH, _profile_response(user_id)),
+	)
 
 	assert success is False
 	assert after['check_in_error']
@@ -529,6 +608,7 @@ async def test_91token_http_only_requires_matching_profile_id(run_91token_http_o
 
 async def test_91token_http_only_does_not_submit_when_status_is_forbidden(run_91token_http_only):
 	success, before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, httpx.Response(403, text='<html>Forbidden</html>')),
 		use_account_entrypoint=True,
@@ -542,6 +622,7 @@ async def test_91token_http_only_does_not_submit_when_status_is_forbidden(run_91
 
 async def test_91token_forbidden_status_reports_reason_without_access_token(run_91token_http_only):
 	success, _before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		(
 			'GET',
@@ -560,6 +641,7 @@ async def test_91token_forbidden_status_reports_reason_without_access_token(run_
 
 async def test_91token_http_only_skips_an_already_checked_in_account(run_91token_http_only):
 	success, before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(True)),
 	)
@@ -575,6 +657,7 @@ async def test_91token_verifies_slider_submits_once_and_confirms_status(
 	run_91token_http_only, http_only, use_account_entrypoint
 ):
 	success, before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, _captcha_response()),
@@ -604,6 +687,7 @@ async def test_91token_http_only_stops_after_a_rejected_submission(run_91token_h
 		response = httpx.Response(200, json={'success': False, 'message': 'private-response'})
 
 	success, before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, _captcha_response()),
@@ -630,6 +714,7 @@ async def test_91token_http_only_stops_after_a_rejected_submission(run_91token_h
 async def test_91token_distinguishes_account_and_ip_checkins(run_91token_http_only, message, checked_today, reason):
 	response = httpx.Response(200, json={'success': False, 'message': message})
 	requests = [
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, _captcha_response()),
@@ -763,6 +848,7 @@ async def test_91token_releases_unused_proxy_allocation_when_no_checkin_submitte
 async def test_91token_quarantines_node_and_ip_when_ip_already_checked_in(monkeypatch, tmp_path):
 	pending = deque(
 		[
+			('GET', '/api/status', _login_settings_response()),
 			('GET', PROFILE_PATH, _profile_response(2113)),
 			('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 			('POST', CAPTCHA_PATH, _captcha_response()),
@@ -793,6 +879,7 @@ async def test_91token_quarantines_node_and_ip_when_ip_already_checked_in(monkey
 async def test_91token_keeps_proxy_allocation_locked_after_confirmed_checkin(monkeypatch, tmp_path):
 	pending = deque(
 		[
+			('GET', '/api/status', _login_settings_response()),
 			('GET', PROFILE_PATH, _profile_response(2113)),
 			('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 			('POST', CAPTCHA_PATH, _captcha_response()),
@@ -817,6 +904,7 @@ async def test_91token_keeps_proxy_allocation_locked_after_confirmed_checkin(mon
 @pytest.mark.parametrize('stage', ['issue', 'verify', 'token'])
 async def test_91token_failed_slider_never_submits_checkin(run_91token_http_only, stage):
 	requests = [
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, httpx.Response(403) if stage == 'issue' else _captcha_response()),
@@ -834,6 +922,7 @@ async def test_91token_failed_slider_never_submits_checkin(run_91token_http_only
 async def test_91token_ambiguous_slider_never_verifies(monkeypatch, run_91token_http_only):
 	monkeypatch.setattr('captcha_ocr.slider.solve_challenge', Mock(side_effect=ValueError('ambiguous')))
 	success, _before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, _captcha_response()),
@@ -848,6 +937,7 @@ async def test_91token_never_submits_expired_challenge_or_token(monkeypatch, run
 	clock = [0, 121] if expired_stage == 'challenge' else [0, 0, 0, 61]
 	monkeypatch.setattr(checkin, 'time', SimpleNamespace(monotonic=Mock(side_effect=clock)))
 	requests = [
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, _captcha_response()),
@@ -863,6 +953,7 @@ async def test_91token_never_submits_expired_challenge_or_token(monkeypatch, run
 @pytest.mark.parametrize('submission', [httpx.Response(502), httpx.ReadTimeout('private-request'), httpx.Response(200)])
 async def test_91token_uncertain_submission_is_confirmed_without_replay(run_91token_http_only, submission, capsys):
 	success, _before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, _captcha_response()),
@@ -879,6 +970,7 @@ async def test_91token_uncertain_submission_is_confirmed_without_replay(run_91to
 
 async def test_91token_reward_response_alone_does_not_confirm_checkin(run_91token_http_only):
 	success, _before, after = await run_91token_http_only(
+		('GET', '/api/status', _login_settings_response()),
 		('GET', PROFILE_PATH, _profile_response()),
 		('GET', CHECKIN_STATUS_PATH, _status_response(False)),
 		('POST', CAPTCHA_PATH, _captcha_response()),

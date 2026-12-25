@@ -2923,11 +2923,10 @@ async def _91token_dashboard_logout(client: httpx.AsyncClient) -> None:
 	print('WARNING: 91Token temporary dashboard session logout was not confirmed')
 
 
-async def _91token_dashboard_login(client: httpx.AsyncClient, username: str, password: str) -> tuple[str, str, dict]:
-	response = await client.get('/api/status')
-	payload = _parse_91token_http_response(response)
-	config = payload.get('data') if payload is not None else None
-	if not isinstance(config, dict) or config.get('password_login_enabled') is not True:
+async def _91token_dashboard_login(
+	client: httpx.AsyncClient, username: str, password: str, config: dict
+) -> tuple[str, str, dict]:
+	if config.get('password_login_enabled') is not True:
 		raise ValueError('91Token password login settings unavailable or login disabled; no login submitted')
 	if config.get('password_login_encryption_enabled') is not False:
 		raise ValueError('91Token password encryption is required or unknown; use the website to log in')
@@ -3040,13 +3039,10 @@ async def _run_91token_check_in_impl(
 		return failed('91Token requires a valid account ID and access token')
 	mask_tokens(password, access_token)
 	redactions = [password, access_token]
-	headers = {'Accept': 'application/json', 'New-Api-User': expected_id}
-	if not password_login:
-		headers['Authorization'] = f'Bearer {access_token}'
 	use_proxy = provider_config.use_proxy if provider_config is not None else True
 	client_kwargs: dict = {
 		'base_url': 'https://91token.com',
-		'headers': headers,
+		'headers': {'Accept': 'application/json'},
 		'trust_env': False,
 		'follow_redirects': False,
 		'timeout': 30.0,
@@ -3059,17 +3055,34 @@ async def _run_91token_check_in_impl(
 		return failed('91Token requires a proxy with a verified distinct exit IP')
 	try:
 		async with httpx.AsyncClient(**client_kwargs) as client:
+			payload = _parse_91token_http_response(await client.get('/api/status'))
+			config = payload.get('data') if payload is not None else None
+			if not isinstance(config, dict) or not config:
+				return failed('91Token 验证配置不可用，签到未提交')
+			provider = str(config.get('captcha_provider') or '').strip().lower()
+			aliyun = provider == 'aliyun' or (not provider and config.get('aliyun_captcha_enabled') is True)
+			reward_requires_slider = aliyun and config.get('checkin_captcha_required') is True
+			manual_hint = '签到未提交。请在官网手动签到 https://91token.com/profile'
+			if password_login and aliyun and config.get('login_captcha_required') is True:
+				stage = '登录和签到' if reward_requires_slider else '登录'
+				return failed(f'{stage}需阿里云滑块验证，{manual_hint}')
+
+			client.headers['New-Api-User'] = expected_id
 			session_id = None
 			try:
 				if password_login:
 					try:
-						access_token, session_id, user = await _91token_dashboard_login(client, username, password)
+						access_token, session_id, user = await _91token_dashboard_login(
+							client, username, password, config
+						)
 					except ValueError as exc:
 						return failed(f'91Token dashboard login: {exc}')
 					client.headers['New-Api-User'] = str(user['id'])
 					redactions.extend((access_token, session_id))
 					if str(user['id']) != expected_id or user.get('username') != username:
 						return failed('91Token dashboard login identity does not match the configured account')
+				else:
+					client.headers['Authorization'] = f'Bearer {access_token}'
 				response = await client.get('/api/user/self')
 				payload = _parse_91token_http_response(response)
 				profile = payload.get('data') if payload is not None else None
@@ -3109,6 +3122,10 @@ async def _run_91token_check_in_impl(
 					)
 				if checked_today:
 					return True, before, {**before, 'checked_in_today': True, 'check_in_submitted': False}
+				if reward_requires_slider:
+					return failed(f'签到需阿里云滑块验证，{manual_hint}')
+				if aliyun:
+					return failed(f'暂不支持当前签到配置，{manual_hint}')
 
 				try:
 					token = await _91token_captcha_token(client, f'{checkin_path}/captcha')
