@@ -52,7 +52,7 @@ jobs:
       PYTHONUNBUFFERED: 1
       CHECKIN_TIMEZONE: Asia/Shanghai
       CHECKIN_DISABLED_PROVIDERS: qingjiu,vsllm,thousandyuan
-      DEBUG_MODE: false
+      DEBUG_MODE: true
       NOTIFY_EVERY_RUN: true
       CHECKIN_TARGET_ACCOUNTS: ${{ inputs.target_accounts }}
       # Skip accounts already confirmed successful earlier on the same Asia/Shanghai day.

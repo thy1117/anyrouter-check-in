@@ -2398,6 +2398,7 @@ async def _check_in_in_authenticated_page(
 		if turnstile_required and not token:
 			last_error = turnstile_error or 'Turnstile token was not obtained'
 			print(f'[WARN] {account_name}: {last_error} (attempt {attempt}/{GOROUTER_TURNSTILE_ATTEMPTS})')
+			await save_login_screenshot(page, provider_config.name, account_name, f'turnstile-attempt-{attempt}')
 			await reset_turnstile_in_page(page)
 			continue
 
