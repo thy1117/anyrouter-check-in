@@ -240,7 +240,7 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 	launch_kwargs: dict = {
 		'headless': settings.headless,
 		'humanize': settings.humanize,
-		'args': ['--window-size=1920,1080'],
+		'args': ['--window-size=1920,1080', '--fingerprint=off'],
 	}
 	if settings.humanize:
 		launch_kwargs['human_preset'] = 'careful'
@@ -262,7 +262,7 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 		settings.profile_dir.mkdir(parents=True, exist_ok=True)
 		if settings.profile_dir.parent.name == 'vsllm':
 			seed = 10000 + zlib.crc32(str(settings.profile_dir).encode()) % 90000
-			launch_kwargs['args'] = [*launch_kwargs['args'], f'--fingerprint={seed}']
+			launch_kwargs['args'] = ['--window-size=1920,1080', f'--fingerprint={seed}']
 		return await launch_persistent_context_async(str(settings.profile_dir), **launch_kwargs)
 
 	from cloakbrowser import launch_async
