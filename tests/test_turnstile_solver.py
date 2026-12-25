@@ -70,6 +70,8 @@ class FakePage:
 			return 'widget-0'
 		if 'turnstile.remove' in script:
 			return None
+		if 'checkin-turnstile-host' in script:
+			return {'x': 24.0, 'y': 24.0, 'width': 308.0, 'height': 79.0}
 		return self._poll_results.pop(0) if self._poll_results else {'token': '', 'error': ''}
 
 	async def wait_for_timeout(self, ms):
@@ -104,6 +106,16 @@ def test_render_preserves_optional_verification_context(context, expected_option
 	assert page.render_options == {'sitekey': '0xKEY', **expected_options}
 
 
+def test_waits_for_managed_token_before_clicking():
+	page = FakePage(
+		[{'token': '', 'error': ''}, {'token': 'tok-managed-later', 'error': ''}],
+		frames_after_render=[FakeFrame(CHALLENGE_URL, GOOD_BOX)],
+	)
+
+	assert asyncio.run(solve_turnstile_in_page(page, '0xKEY', managed_wait_ms=2_000)) == ('tok-managed-later', None)
+	assert page.mouse.events == []
+
+
 def test_clicks_checkbox_then_returns_token():
 	# widget 在 closed shadow root 里，只能靠 frame 的 bounding box 定位勾选框。
 	page = FakePage(
@@ -111,7 +123,7 @@ def test_clicks_checkbox_then_returns_token():
 		frames_after_render=[FakeFrame(CHALLENGE_URL, GOOD_BOX)],
 	)
 
-	assert asyncio.run(solve_turnstile_in_page(page, '0xKEY')) == ('tok-clicked', None)
+	assert asyncio.run(solve_turnstile_in_page(page, '0xKEY', managed_wait_ms=0)) == ('tok-clicked', None)
 	assert page.mouse.events == [
 		('move', -100, -20, 1),
 		('move', 50, 60, 14),
@@ -146,6 +158,20 @@ def test_ignores_one_by_one_stub_frame():
 	assert page.mouse.events == []
 
 
+def test_prefers_injected_widget_over_later_site_login_widget():
+	# 登录页自己的 widget 可能排在前面，不能拿它当点击目标。
+	site = FakeFrame(CHALLENGE_URL, {'x': 752.0, 'y': 698.5, 'width': 300.0, 'height': 65.0})
+	injected = FakeFrame(OTHER_CHALLENGE_URL, GOOD_BOX)
+	page = FakePage(
+		[{'token': '', 'error': ''}, {'token': 'tok-injected', 'error': ''}],
+		frames_after_render=[site, injected],
+	)
+
+	assert asyncio.run(solve_turnstile_in_page(page, '0xKEY', managed_wait_ms=0)) == ('tok-injected', None)
+	assert ('move', 50, 60, 14) in page.mouse.events
+	assert ('move', 774, 731, 14) not in page.mouse.events
+
+
 def test_picks_new_frame_when_site_widget_already_present():
 	stale = FakeFrame(CHALLENGE_URL, {'x': 400.0, 'y': 500.0, 'width': 300.0, 'height': 65.0})
 	fresh = FakeFrame(OTHER_CHALLENGE_URL, GOOD_BOX)
@@ -155,7 +181,7 @@ def test_picks_new_frame_when_site_widget_already_present():
 		frames_after_render=[stale, fresh],
 	)
 
-	assert asyncio.run(solve_turnstile_in_page(page, '0xKEY')) == ('tok-fresh', None)
+	assert asyncio.run(solve_turnstile_in_page(page, '0xKEY', managed_wait_ms=0)) == ('tok-fresh', None)
 	assert ('move', 50, 60, 14) in page.mouse.events
 
 

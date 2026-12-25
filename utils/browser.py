@@ -68,6 +68,7 @@ WAF_COOKIE_TIMEOUT_MS = 20_000
 SESSION_WAIT_TIMEOUT_MS = 45_000
 TURNSTILE_TIMEOUT_MS = 60_000
 TURNSTILE_POST_CLICK_TIMEOUT_MS = 25_000
+TURNSTILE_MANAGED_WAIT_MS = 8_000
 TURNSTILE_CHECKBOX_OFFSET_X = 22
 
 _VISIBLE_CHECK_JS = """
@@ -746,13 +747,37 @@ _TURNSTILE_CLEANUP_JS = """
 }
 """
 
+_TURNSTILE_HOST_BOX_JS = """
+() => {
+	const host = document.getElementById('checkin-turnstile-host');
+	if (!host) return null;
+	const rect = host.getBoundingClientRect();
+	return {x: rect.x, y: rect.y, width: rect.width, height: rect.height};
+}
+"""
+
+
+def _turnstile_box_overlaps_host(box: dict, host: dict) -> bool:
+	cx = box['x'] + box['width'] / 2
+	cy = box['y'] + box['height'] / 2
+	return (
+		host['x'] - 24 <= cx <= host['x'] + host['width'] + 24
+		and host['y'] - 24 <= cy <= host['y'] + host['height'] + 24
+	)
+
 
 async def turnstile_widget_box(page: Page, known_frame_urls: set[str]) -> dict | None:
 	"""找到新出现的 Turnstile challenge iframe 的可见区域。
 
 	widget 挂在 closed shadow root 里，``document.querySelectorAll('iframe')``
 	看不到它，只有 Playwright 的 frame 列表能穿透，所以从 frame 反查元素。
+	登录页自己的 widget 可能比我们后出现，必须点注入宿主上的那个。
 	"""
+	try:
+		host = await page.evaluate(_TURNSTILE_HOST_BOX_JS)
+	except Exception:
+		host = None
+	fallback = None
 	for frame in page.frames:
 		if 'challenges.cloudflare.com' not in frame.url or frame.url in known_frame_urls:
 			continue
@@ -760,9 +785,13 @@ async def turnstile_widget_box(page: Page, known_frame_urls: set[str]) -> dict |
 			box = await (await frame.frame_element()).bounding_box()
 		except Exception:  # nosec B112 - frame 可能在轮询间隙被替换
 			continue
-		if box and box['width'] > 100 and box['height'] > 30:
+		if not box or box['width'] <= 100 or box['height'] <= 30:
+			continue
+		if isinstance(host, dict) and _turnstile_box_overlaps_host(box, host):
 			return box
-	return None
+		if fallback is None:
+			fallback = box
+	return None if isinstance(host, dict) else fallback
 
 
 async def click_turnstile_checkbox(page: Page, box: dict) -> None:
@@ -786,6 +815,7 @@ async def solve_turnstile_in_page(
 	c_data: str | None = None,
 	timeout_ms: int = TURNSTILE_TIMEOUT_MS,
 	post_click_timeout_ms: int = TURNSTILE_POST_CLICK_TIMEOUT_MS,
+	managed_wait_ms: int = TURNSTILE_MANAGED_WAIT_MS,
 ) -> tuple[str | None, str | None]:
 	"""在当前页面自渲染 Turnstile 并点过交互式挑战，返回 (token, error)。
 
@@ -795,6 +825,8 @@ async def solve_turnstile_in_page(
 	站点提供 action/cData 时原样传给 widget；省略时保持默认验证上下文。
 
 	勾选框必须用真实鼠标事件点，``locator.click()`` 进不去 closed shadow root。
+	widget 出现后会先显示“正在验证”，这时点击会直接失败；先等托管验证结束，
+	仍无 token 再点“请验证您是真人”。
 
 	被 Cloudflare 限流时 widget 会停在 ``before-interactive`` 且既不回调也不报
 	错，所以点击后单独用一个较短的超时，让调用方尽快换一个新 widget 重试。
@@ -829,6 +861,16 @@ async def solve_turnstile_in_page(
 	if not box:
 		return None, 'Turnstile widget did not become interactive'
 
+	managed_deadline = min(deadline, time.monotonic() + managed_wait_ms / 1000)
+	while time.monotonic() < managed_deadline:
+		state = await page.evaluate(_TURNSTILE_POLL_JS)
+		if state['token']:
+			return state['token'], None
+		if state['error']:
+			return None, f'Turnstile failed - {state["error"][:80]}'
+		await asyncio.sleep(0.5)
+
+	box = await turnstile_widget_box(page, known_frame_urls) or box
 	await click_turnstile_checkbox(page, box)
 
 	# 交互后 Cloudflare 通常 1-2 秒内回调，慢的时候要等挑战跑完。

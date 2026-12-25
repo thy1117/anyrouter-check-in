@@ -286,7 +286,7 @@ class AppConfig:
 			'superqiyu': ProviderConfig(
 				name='superqiyu',
 				domain='https://www.superqiyu.org',
-				login_path='/profile',
+				login_path='/',
 				sign_in_path='/api/user/checkin',
 				check_in_status_path='/api/user/checkin',
 				user_info_path='/api/user/self',
@@ -564,7 +564,7 @@ class AppConfig:
 			'laomo': ProviderConfig(
 				name='laomo',
 				domain='https://api.2020111.xyz',
-				login_path='/console/personal',
+				login_path='/',
 				sign_in_path='/api/user/checkin',
 				check_in_status_path='/api/user/checkin',
 				user_info_path='/api/user/self',

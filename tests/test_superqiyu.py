@@ -14,7 +14,7 @@ def test_superqiyu_configuration_and_account_slot(monkeypatch):
 	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
 	provider = AppConfig.load_from_env().providers['superqiyu']
 	assert provider.domain == 'https://www.superqiyu.org'
-	assert provider.login_path == '/profile'
+	assert provider.login_path == '/'
 	assert provider.user_info_path == '/api/user/self'
 	assert provider.sign_in_path == provider.check_in_status_path == '/api/user/checkin'
 	assert provider.api_user_key == 'New-Api-User'

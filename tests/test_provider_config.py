@@ -394,7 +394,7 @@ def test_laomo_provider_is_builtin(monkeypatch):
 	# 站点 turnstile_check 为开启，POST /api/user/checkin 缺 token 时返回
 	# 「Turnstile token 为空」，因此复用页内渲染 widget 取 token 的流程。
 	assert provider.domain == 'https://api.2020111.xyz'
-	assert provider.login_path == '/console/personal'
+	assert provider.login_path == '/'
 	assert provider.sign_in_path == '/api/user/checkin'
 	assert provider.check_in_status_path == '/api/user/checkin'
 	assert provider.user_info_path == '/api/user/self'
