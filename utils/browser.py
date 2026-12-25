@@ -240,7 +240,8 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 	launch_kwargs: dict = {
 		'headless': settings.headless,
 		'humanize': settings.humanize,
-		'args': ['--window-size=1920,1080', '--fingerprint=off'],
+		'args': ['--window-size=1920,1080'],
+		'locale': 'zh-CN',
 	}
 	if settings.humanize:
 		launch_kwargs['human_preset'] = 'careful'
