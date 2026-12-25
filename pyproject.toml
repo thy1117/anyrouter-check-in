@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
   "httpx[http2]>=0.24.0",
   "cryptography>=43.0.0",
-  "cloakbrowser>=0.6.5,<0.7",
+  "cloakbrowser[geoip]>=0.6.5,<0.7",
   "python-dotenv>=1.0.0",
   "numpy>=1.26.0",
   "pillow>=10.0.0",

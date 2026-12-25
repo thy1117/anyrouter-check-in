@@ -246,6 +246,7 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 	proxy = get_playwright_proxy(use_proxy=use_proxy)
 	if proxy:
 		launch_kwargs['proxy'] = proxy
+		launch_kwargs['geoip'] = True
 		if is_debug_enabled():
 			print(f'[INFO] Browser proxy enabled: {proxy["server"]}')
 		else:

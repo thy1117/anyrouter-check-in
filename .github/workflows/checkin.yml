@@ -89,11 +89,12 @@ jobs:
       with:
         path: ~/.cloakbrowser
         key: ${{ runner.os }}-cloakbrowser-v2
-        restore-keys: |
-          ${{ runner.os }}-cloakbrowser-
 
     - name: 安装 CloakBrowser
       run: |
+        sudo apt-get update
+        sudo apt-get install -y fonts-noto-color-emoji fonts-freefont-ttf fonts-unifont \
+          fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
         uv run python -m cloakbrowser install
         echo "✅ CloakBrowser 安装完成"
 
