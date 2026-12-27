@@ -324,13 +324,13 @@ async def test_notification_ends_with_single_account_sites_even_with_missing_mul
 			('42w', '42-Dodo'),
 			('ciyuan', '词元站-1'),
 			('elysiver', '烁-thy1117'),
-			('laomo', '老魔公益站-thy1117'),
+			('laomo', 'Laomo test account'),
 			('kapibala', 'Kapibala-1'),
 			('livelove', 'LiveLove-1'),
 			('llmpm', 'llm.pm-Dodo'),
 			('ruachat', 'rua-chat-account-1'),
 			('kapibala', 'Kapibala-2'),
-			('superqiyu', 'SuperQiyu-554'),
+			('superqiyu', 'SuperQiyu test account'),
 			('yuecheng', '月城公益站-thy1117'),
 			('ciyuan', '词元站-2'),
 			('sheapi', 'SheApi-only'),
@@ -356,7 +356,7 @@ async def test_notification_ends_with_single_account_sites_even_with_missing_mul
 	assert runner.await_count == len(accounts)
 	sender.assert_called_once()
 	message = sender.call_args.args[1]
-	assert '❌ 老魔公益站-thy1117 ·' in message.split('💰 余额明细')[0]
+	assert '❌ Laomo test account ·' in message.split('💰 余额明细')[0]
 	assert '词元站-2 · balance unavailable' in message
 	rows = [
 		line.split('｜', 1)[0]
@@ -367,12 +367,12 @@ async def test_notification_ends_with_single_account_sites_even_with_missing_mul
 	assert rows[3:] == [
 		'✅ 42-Dodo',
 		'✅ 烁-thy1117',
-		'❌ 老魔公益站-thy1117',
+		'❌ Laomo test account',
 		'✅ LiveLove-1',
 		'✅ llm.pm-Dodo',
 		'✅ rua-chat-account-1',
 		'✅ SheApi-only',
-		'✅ SuperQiyu-554',
+		'✅ SuperQiyu test account',
 		'✅ 月城公益站-thy1117',
 	]
 
