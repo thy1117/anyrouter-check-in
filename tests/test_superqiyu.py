@@ -26,9 +26,12 @@ def test_superqiyu_provider_configuration(monkeypatch):
 	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps([{'name': 'Existing', 'access_token': 'old'}]))
 	monkeypatch.setenv(
 		'EXTRA_ACCOUNTS',
-		json.dumps([{'name': 'SuperQiyu test account', 'provider': 'superqiyu', 'api_user': '123', 'access_token': 'test'}]),
+		json.dumps(
+			[{'name': 'SuperQiyu test account', 'provider': 'superqiyu', 'api_user': '123', 'access_token': 'test'}]
+		),
 	)
 	accounts = load_accounts_config()
+	assert accounts is not None
 	assert [account.name for account in accounts] == ['Existing', 'SuperQiyu test account']
 	assert accounts[-1].provider == 'superqiyu' and accounts[-1].api_user == '123'
 
