@@ -343,23 +343,6 @@ Aotera（`https://aotera.cc`）使用新版 NewAPI，签到接口 `POST /api/use
 ]
 ```
 
-### SuperQiyu
-
-SuperQiyu（`https://www.superqiyu.org/profile`）使用 NewAPI 的个人访问令牌（`access_token`）和用户 ID（`api_user`）。内置 `superqiyu` Provider 复用浏览器 Turnstile 签到流程，先读取今日状态，未签到时提交一次，再由服务端状态确认结果。
-
-`SuperQiyu-554` 保存在 `production` Environment Secret `EXTRA_ACCOUNTS_110`：
-
-```json
-[
-  {
-    "name": "SuperQiyu-554",
-    "provider": "superqiyu",
-    "access_token": "个人访问令牌",
-    "api_user": "554"
-  }
-]
-```
-
 ### RunToken
 
 `RunToken-1117`–`RunToken-1123`、`RunToken-1125` 已从自动签到中移除；对应的仓库级 Secret `EXTRA_ACCOUNTS_150`–`EXTRA_ACCOUNTS_157` 和工作流加载引用一并删除。内置 `runtoken` Provider 保留供以后复用，不影响其他站点。
@@ -504,19 +487,6 @@ Ark API（`https://windhub.cc`）是挂在 Cloudflare 后面的新版 NewAPI，�
 - 该站的令牌校验要求 `Authorization: Bearer <token>` 与 `New-Api-User: <用户 ID>` 同时带上，缺少后者会返回 `Unauthorized, New-Api-User header not provided`，所以 `api_user` 是必填项。
 - 虽然站点在 Cloudflare 后面，但 `/api` 下的接口不触发挑战，httpx 直连即可拿到 200，因此不用开代理、WAF cookie 或页内请求。
 - 重复签到时接口返回 HTTP 200 + `{"success": false, "message": "今日已签到"}`，脚本的 `ALREADY_CHECKED_KEYWORDS` 已覆盖「今日已签到」，会判定为成功。
-
-### 老魔公益站
-
-老魔公益站（`https://api.2020111.xyz`）与 GoRouter/JustWoker/TaBiToken 同构：新版 NewAPI，签到接口 `POST /api/user/checkin` 带 Cloudflare Turnstile 校验（站点 `turnstile_check` 为开启，缺少 token 时服务端返回「Turnstile token 为空」），走完全一致的实现（页内渲染 widget 拿 token → 作为 `?turnstile=` 查询参数提交 → 以 `stats.checked_in_today` 判定成功）。凭据用**系统访问令牌（access_token）**加**用户 ID（api_user）**：
-
-1. 浏览器登录后打开 <https://api.2020111.xyz/console/personal>
-2. 复制「系统访问令牌 / Access Token」（如未生成过则点「重新生成」，旧令牌会立刻作废）
-3. `api_user` 就是 `/api/user/self` 返回的 `data.id`
-4. 写成一份 JSON 存到 production Environment Secret `EXTRA_ACCOUNTS_23`
-
-```json
-[{ "name": "老魔公益站-thy1117", "provider": "laomo", "access_token": "xxx", "api_user": "4703" }]
-```
 
 ### 123NHH
 

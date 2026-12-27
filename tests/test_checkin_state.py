@@ -184,7 +184,7 @@ async def test_turnstile_flow_sends_api_user_header(monkeypatch, navigation_fail
 	async def fake_request(page, path, *, method='GET', headers=None):
 		requests.append((method, path, dict(headers or {})))
 		if path == '/api/user/self':
-			return 200, '{"success":true,"data":{"id":4703,"quota":1000000,"used_quota":0}}'
+			return 200, '{"success":true,"data":{"id":123,"quota":1000000,"used_quota":0}}'
 		return 200, '{"success":true,"data":{"stats":{"checked_in_today":true}}}'
 
 	monkeypatch.setattr(
@@ -201,7 +201,7 @@ async def test_turnstile_flow_sends_api_user_header(monkeypatch, navigation_fail
 		provider='laomo',
 		name='Laomo',
 		access_token='secret-token',
-		api_user='4703',
+		api_user='123',
 	)
 	provider = ProviderConfig(
 		name='laomo',
@@ -224,7 +224,7 @@ async def test_turnstile_flow_sends_api_user_header(monkeypatch, navigation_fail
 	assert success is True
 	assert requests
 	assert all(headers['Authorization'] == 'Bearer secret-token' for _, _, headers in requests)
-	assert all(headers['New-Api-User'] == '4703' for _, _, headers in requests)
+	assert all(headers['New-Api-User'] == '123' for _, _, headers in requests)
 
 
 def test_balance_lines_grouped_by_provider():
