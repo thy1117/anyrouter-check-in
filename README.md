@@ -374,7 +374,7 @@ Zero.cat（`https://zero.cat/profile`）使用 NewAPI 的个人访问令牌（`a
 
 脚本先读取 `/api/status`，按官网同一规则选择验证码：`captcha_provider` 为 `turnstile`、`aliyun` 或 `slider` 时直接采用。未声明或无法识别时，`aliyun_captcha_enabled` 优先，其次是开启的 `turnstile_check` 加 `turnstile_site_key`，否则使用拼图滑块。
 
-当前站点是 Turnstile。浏览器打开官网登录页 `/sign-in`（与页面上的官方组件同一地址），在 CloakBrowser 会话中用状态接口返回的 site key 自渲染 300×65 的验证码。登录和签到分别拿到新令牌，通过 `X-Captcha-Token` 提交到 `/api/user/login` 和 `POST /api/user/daily-reward`。登录令牌和签到令牌不复用。site key 缺失或验证未完成时停止，不提交登录或签到。验证失败会重置 widget、重新打开登录页并重试，最多 3 次。Cloudflare 返回 `600*` 时，先把当前出口标入冷却并切换到另一个互异节点，再重试。`CHECKIN_91TOKEN_PROXY_NODES` 只包含一个节点时，固定使用该出口，不再切走。
+当前站点是 Turnstile。浏览器打开官网登录页 `/sign-in`（与页面上的官方组件同一地址），在 CloakBrowser 会话中用状态接口返回的 site key 自渲染 300×65 的验证码。登录和签到分别拿到新令牌，通过 `X-Captcha-Token` 提交到 `/api/user/login` 和 `POST /api/user/daily-reward`。登录令牌和签到令牌不复用。site key 缺失或验证未完成时停止，不提交登录或签到。验证失败会重置 widget。只有挑战卡住时才重新打开登录页并重试，最多 3 次；Cloudflare 直接拒绝（`600*`）时停止，不在同一出口上反复提交。`CHECKIN_91TOKEN_PROXY_NODES` 只包含一个节点时，固定使用该出口。
 
 `captcha_provider` 为 `aliyun` 时，登录和签到走阿里云验证码 2.0 滑块：浏览器用与 GoRouter / Kapibala 相同的 CloakBrowser 会话，按官网参数自渲染嵌入式滑块并拖到末端，拿到 `captchaVerifyParam` 后在同一页面里提交。登录场景和签到场景使用不同的 Scene ID，验证码令牌不复用。验证参数必须由该浏览器会话提交，不能改用独立 HTTP 客户端。
 
@@ -384,7 +384,7 @@ Zero.cat（`https://zero.cat/profile`）使用 NewAPI 的个人访问令牌（`a
 
 若站点使用旧版拼图，脚本仍走原来的 HTTP 流程：完成 `/api/captcha/login` 拼图验证后登录，未签到时再解 `/api/user/daily-reward/captcha` 领奖拼图。高光、低纹理拼块在颜色匹配不明确时使用缺口轮廓匹配，仍拒绝重复缺口；每次获取验证码前等待 5 秒。拼图不明确、响应无效、验证失败（含 HTTP 429）或令牌过期时停止，不猜测重试。
 
-91Token 默认通过 Mihomo 代理池为每个账号分配实测互异的公网出口 IP。`CHECKIN_91TOKEN_PROXY_NODES=家宽` 时，全部账号改走服务器上的家宽出口，不再要求互异 IP。未提交签到时释放出口占用。Turnstile 报 `600*` 或挑战卡住，以及同 IP 当日已签到时，将该出口标入 24 小时冷却，避免后续账号重复使用被拒绝的节点。个人访问令牌仍仅保存在原有 GitHub Secret 中。
+91Token 默认通过 Mihomo 代理池为每个账号分配实测互异的公网出口 IP。`CHECKIN_91TOKEN_PROXY_NODES=家宽` 时，全部账号改走服务器上的家宽出口，不再要求互异 IP。未提交签到时释放出口占用。Turnstile 报 `600*`，或同 IP 当日已签到时，将该出口标入 24 小时冷却，避免后续账号重复使用被拒绝的节点。挑战卡住不冷却出口。个人访问令牌仍仅保存在原有 GitHub Secret 中。
 
 ### Kapibala
 

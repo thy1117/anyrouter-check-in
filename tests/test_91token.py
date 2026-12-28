@@ -804,7 +804,7 @@ async def test_91token_turnstile_skips_checkin_when_already_checked_in(monkeypat
 
 
 async def test_91token_turnstile_failure_never_submits_login_or_checkin(monkeypatch, run_91token_turnstile):
-	account, provider, _page, context, solve, _status = run_91token_turnstile
+	account, provider, page, context, solve, _status = run_91token_turnstile
 	solve.side_effect = [(None, 'Turnstile challenge stalled after click')] * 3
 	request = AsyncMock()
 	monkeypatch.setattr(checkin, 'request_in_page', request)
@@ -815,9 +815,27 @@ async def test_91token_turnstile_failure_never_submits_login_or_checkin(monkeypa
 	assert after['check_in_submitted'] is False
 	assert 'Turnstile incomplete' in after['check_in_error']
 	assert solve.await_count == 3
+	assert all(call.kwargs == {} for call in solve.await_args_list)
 	request.assert_not_awaited()
 	context.close.assert_awaited_once()
-	assert [call.args[0] for call in _page.goto.await_args_list] == [checkin._91TOKEN_SIGN_IN_URL] * 3
+	assert [call.args[0] for call in page.goto.await_args_list] == [checkin._91TOKEN_SIGN_IN_URL] * 3
+
+
+async def test_91token_turnstile_rejection_is_not_retried(monkeypatch, run_91token_turnstile):
+	account, provider, page, context, solve, _status = run_91token_turnstile
+	solve.side_effect = [(None, 'Turnstile failed - 600010')]
+	request = AsyncMock()
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is False
+	assert after['check_in_submitted'] is False
+	assert '600010' in after['check_in_error']
+	assert solve.await_count == 1
+	request.assert_not_awaited()
+	context.close.assert_awaited_once()
+	page.goto.assert_awaited_once()
 
 
 async def test_91token_turnstile_600_rotates_exit_and_quarantines_it(monkeypatch, run_91token_turnstile, tmp_path):
@@ -839,15 +857,14 @@ async def test_91token_turnstile_600_rotates_exit_and_quarantines_it(monkeypatch
 	assert success is False
 	assert after['check_in_submitted'] is False
 	assert '600010' in after['check_in_error']
-	assert solve.await_count == 3
-	assert all(call.kwargs.get('action') is None for call in solve.await_args_list)
+	assert solve.await_count == 1
 	request.assert_not_awaited()
-	assert switched == ['node-b', 'node-b']
-	assert [call.args[0] for call in page.goto.await_args_list] == [checkin._91TOKEN_SIGN_IN_URL] * 3
+	assert switched == []
+	page.goto.assert_awaited_once()
 	state = json.loads((tmp_path / 'state.json').read_text(encoding='utf-8'))['91token']
 	assert account.name not in state
 	assert state['__cooldown__:node-a']['node'] == 'node-a'
-	assert state['__cooldown__:node-b']['node'] == 'node-b'
+	assert '__cooldown__:node-b' not in state
 
 
 def test_91token_rotates_rejected_exit_to_the_next_node(monkeypatch, tmp_path):
@@ -896,7 +913,6 @@ def test_91token_rotation_continues_when_the_switch_fails(monkeypatch, tmp_path)
 	'error',
 	[
 		'91Token Turnstile incomplete (Turnstile failed - 600010); no check-in submitted',
-		'91Token Turnstile incomplete (Turnstile challenge stalled after click); no check-in submitted',
 	],
 )
 def test_91token_quarantines_a_rejected_turnstile_exit(monkeypatch, tmp_path, error):
@@ -914,6 +930,30 @@ def test_91token_quarantines_a_rejected_turnstile_exit(monkeypatch, tmp_path, er
 	state = json.loads((tmp_path / 'state.json').read_text(encoding='utf-8'))['91token']
 	assert '91Token-1117' not in state
 	assert state['__cooldown__:node-a']['node'] == 'node-a'
+
+
+def test_91token_releases_a_stalled_turnstile_exit(monkeypatch, tmp_path):
+	from utils.proxy import ProxyNodeAllocator
+
+	allocator = ProxyNodeAllocator(['node-a', 'node-b'], state_file=tmp_path / 'state.json')
+	allocator.assign('91token', '91Token-1117')
+	monkeypatch.setattr(checkin, '_PROXY_ALLOCATOR', allocator)
+
+	checkin._finalize_91token_proxy_allocation(
+		AccountConfig(cookies=None, provider='91token', name='91Token-1117'),
+		(
+			False,
+			None,
+			{
+				'check_in_submitted': False,
+				'check_in_error': (
+					'91Token Turnstile incomplete (Turnstile challenge stalled after click); no check-in submitted'
+				),
+			},
+		),
+	)
+
+	assert json.loads((tmp_path / 'state.json').read_text(encoding='utf-8'))['91token'] == {}
 
 
 async def test_91token_turnstile_missing_site_key_does_not_launch_or_submit(monkeypatch, run_91token_turnstile):

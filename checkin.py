@@ -3051,8 +3051,11 @@ def _91token_proxy_allowlist() -> list[str]:
 
 
 def _91token_turnstile_rejected(error: str) -> bool:
-	"""Cloudflare 600* and a stalled checkbox both mean this exit should not be reused."""
-	return 'Turnstile failed - 600' in error or 'Turnstile challenge stalled' in error
+	"""Cloudflare 600* means this exit was rejected and should not be reused.
+
+	A stalled checkbox is a widget timeout, not a rejected exit, so the node stays available.
+	"""
+	return 'Turnstile failed - 600' in error
 
 
 def _rotate_91token_rejected_exit(account: AccountConfig) -> None:
@@ -3082,18 +3085,21 @@ async def _91token_turnstile_token(page, config: dict, account: AccountConfig, *
 	if not site_key:
 		raise ValueError('91Token Turnstile settings are invalid; no verification submitted')
 	last_error = 'Turnstile token was not obtained'
-	for attempt in range(1, 4):
-		token, error = await solve_turnstile_in_page(page, site_key, continue_after_error=True, timeout_ms=30_000)
+	for attempt in range(1, GOROUTER_TURNSTILE_ATTEMPTS + 1):
+		# Match the sites that already pass Turnstile: solve on the freshly loaded
+		# official page with the full timeout, and only reload after a stall. A
+		# short timeout plus continue_after_error keeps a dead widget alive and
+		# reports the stall before Cloudflare finishes the interactive challenge.
+		token, error = await solve_turnstile_in_page(page, site_key)
 		await reset_turnstile_in_page(page)
 		if isinstance(token, str) and re.fullmatch(r'[!-~]+', token):
 			mask_tokens(token)
 			return token
 		last_error = error or last_error
-		if attempt >= 3:
+		stalled = 'stalled' in str(last_error) or 'did not become interactive' in str(last_error)
+		if not stalled or attempt >= GOROUTER_TURNSTILE_ATTEMPTS:
 			break
-		print(f'[WARN] 91Token Turnstile retry ({attempt}/3): {last_error}')
-		if '600' in str(last_error):
-			_rotate_91token_rejected_exit(account)
+		print(f'[WARN] 91Token Turnstile retry ({attempt}/{GOROUTER_TURNSTILE_ATTEMPTS}): {last_error}')
 		await page.goto(_91TOKEN_SIGN_IN_URL, wait_until='domcontentloaded', timeout=timeout_ms)
 		await wait_for_waf_ready(page, timeout_ms)
 		await asyncio.sleep(GOROUTER_TURNSTILE_RETRY_DELAY_SECONDS)
