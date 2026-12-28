@@ -786,6 +786,7 @@ async def solve_turnstile_in_page(
 	c_data: str | None = None,
 	timeout_ms: int = TURNSTILE_TIMEOUT_MS,
 	post_click_timeout_ms: int = TURNSTILE_POST_CLICK_TIMEOUT_MS,
+	continue_after_error: bool = False,
 ) -> tuple[str | None, str | None]:
 	"""在当前页面自渲染 Turnstile 并点过交互式挑战，返回 (token, error)。
 
@@ -798,6 +799,9 @@ async def solve_turnstile_in_page(
 
 	被 Cloudflare 限流时 widget 会停在 ``before-interactive`` 且既不回调也不报
 	错，所以点击后单独用一个较短的超时，让调用方尽快换一个新 widget 重试。
+
+	``continue_after_error`` 时不把第一次 ``error-callback`` 当成结束。600/300
+	这类挑战失败后，widget 自己还会重试，也可能随后出现可点击的勾选框。
 	"""
 	if not site_key:
 		return None, 'Turnstile site key is empty'
@@ -815,18 +819,23 @@ async def solve_turnstile_in_page(
 
 	deadline = time.monotonic() + timeout_ms / 1000
 	box = None
+	last_error = ''
 	while time.monotonic() < deadline:
 		state = await page.evaluate(_TURNSTILE_POLL_JS)
 		if state['token']:
 			return state['token'], None
 		if state['error']:
-			return None, f'Turnstile failed - {state["error"][:80]}'
+			last_error = str(state['error'])[:80]
+			if not continue_after_error:
+				return None, f'Turnstile failed - {last_error}'
 		box = await turnstile_widget_box(page, known_frame_urls)
 		if box:
 			break
 		await asyncio.sleep(1)
 
 	if not box:
+		if last_error:
+			return None, f'Turnstile failed - {last_error}'
 		return None, 'Turnstile widget did not become interactive'
 
 	await click_turnstile_checkbox(page, box)
@@ -839,7 +848,11 @@ async def solve_turnstile_in_page(
 		if state['token']:
 			return state['token'], None
 		if state['error']:
-			return None, f'Turnstile failed - {state["error"][:80]}'
+			last_error = str(state['error'])[:80]
+			if not continue_after_error:
+				return None, f'Turnstile failed - {last_error}'
+	if last_error and continue_after_error:
+		return None, f'Turnstile failed - {last_error}'
 	return None, 'Turnstile challenge stalled after click'
 
 

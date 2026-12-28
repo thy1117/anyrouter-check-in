@@ -160,12 +160,26 @@ def test_picks_new_frame_when_site_widget_already_present():
 
 
 def test_surfaces_error_callback():
-	page = FakePage([{'token': '', 'error': '300030'}])
+	page = FakePage([{'token': '', 'error': '300030'}, {'token': 'later-token', 'error': ''}])
 
 	token, error = asyncio.run(solve_turnstile_in_page(page, '0xKEY'))
 
 	assert token is None
 	assert '300030' in error
+
+
+def test_continue_after_error_accepts_a_later_token():
+	page = FakePage(
+		[
+			{'token': '', 'error': '600010'},
+			{'token': 'later-token', 'error': '600010'},
+		]
+	)
+
+	token, error = asyncio.run(solve_turnstile_in_page(page, '0xKEY', continue_after_error=True, timeout_ms=5_000))
+
+	assert token == 'later-token'
+	assert error is None
 
 
 def test_rejects_empty_site_key():
