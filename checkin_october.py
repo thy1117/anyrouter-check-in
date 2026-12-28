@@ -193,6 +193,8 @@ async def main() -> None:
 	need_notify = False
 	state_failed = False
 	provider_account_counts: dict[str, int] = {}
+	paused: dict[str, str] = {}
+	deferred: list[str] = []
 
 	try:
 		for i, account in enumerate(accounts):
@@ -203,6 +205,9 @@ async def main() -> None:
 			if daily_state and daily_state.contains(account, i):
 				print(f'[SKIP] {account_name}: Confirmed successful today; no account request')
 				skipped_count += 1
+				continue
+			if account.provider in paused:
+				deferred.append(account_name)
 				continue
 
 			attempted_count += 1
@@ -223,9 +228,13 @@ async def main() -> None:
 							need_notify = True
 							print(f'[FAILED] {state_error}')
 
-				should_notify_this_account = False
 				if not success:
-					should_notify_this_account = True
+					error = october.resolve_check_in_error(user_info_before, user_info_after)
+					if account.provider == '91token' and '91Token Turnstile incomplete' in error:
+						paused[account.provider] = '91Token 人机验证未完成，请在官网手动验证并签到'
+					elif account.provider == 'sheapi' and '该 IP 签到账号数量过多' in error:
+						paused[account.provider] = 'SheApi 已达到 IP 签到账号上限，请等待平台解除限制'
+					notification_content.append(f'❌ {account_name} · {error}')
 					need_notify = True
 					print(f'[NOTIFY] {account_name} failed, will send notification')
 				elif account.provider in _STANDALONE_PROVIDERS:
@@ -265,13 +274,6 @@ async def main() -> None:
 							'success': success,
 						}
 
-				if should_notify_this_account:
-					if success:
-						notification_content.append(f'✅ {account_name} · 今日已签到')
-					else:
-						error = october.resolve_check_in_error(user_info_before, user_info_after)
-						notification_content.append(f'❌ {account_name} · {error}')
-
 			except Exception as e:
 				print(f'[FAILED] {account_name} processing exception: {e}')
 				need_notify = True
@@ -303,7 +305,7 @@ async def main() -> None:
 		else:
 			print('[INFO] No balance changes detected')
 
-	if current_balance_hash and not target_accounts_env and not skipped_count:
+	if current_balance_hash and not target_accounts_env and not skipped_count and not deferred:
 		october.save_balance_hash(current_balance_hash)
 
 	notify_every_run = october.should_notify_every_run()
@@ -328,6 +330,10 @@ async def main() -> None:
 			summary.append('⚠️ 当日成功记录保存失败，请检查运行日志')
 		if failed_count:
 			summary.append(f'❌ 失败：{failed_count} 个')
+		for reason in paused.values():
+			summary.append(f'⏸️ 本轮暂停：{reason}')
+		if deferred:
+			summary.append(f'未执行：{len(deferred)} 个（{"、".join(deferred)}）')
 		if notification_content:
 			summary.extend(['', '❌ 失败详情', '\n'.join(notification_content)])
 		if check_in_success_items:

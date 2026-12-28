@@ -14,6 +14,38 @@ yaml = import_module('yaml')
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.asyncio
+async def test_provider_limits_pause_only_remaining_accounts_in_round(monkeypatch):
+	engine = checkin_october.october
+	providers = ['91token', 'sheapi', '91token', 'sheapi', 'other']
+	accounts = [AccountConfig(cookies=None, provider=p, name=f'user-{i}') for i, p in enumerate(providers)]
+	monkeypatch.setattr(engine.AppConfig, 'load_from_env', lambda: SimpleNamespace(providers={}))
+	monkeypatch.setattr(engine, 'load_accounts_config', lambda: accounts)
+	monkeypatch.setattr(engine, 'load_balance_hash', lambda: None)
+	monkeypatch.setattr(engine, 'write_run_summary', Mock())
+	monkeypatch.setattr(checkin_october, 'create_daily_success_state', lambda _: None)
+	monkeypatch.setenv('CHECKIN_TARGET_ACCOUNTS', '')
+	sender = Mock(return_value={'Telegram': True})
+	monkeypatch.setattr(engine.notify, 'push_message', sender)
+	runner = AsyncMock(
+		side_effect=[
+			(False, None, {'check_in_error': '91Token dashboard login: 91Token Turnstile incomplete (600010)'}),
+			(False, None, {'check_in_error': 'Check-in failed - 该 IP 签到账号数量过多，请稍后再试'}),
+			(True, None, None),
+		]
+	)
+	monkeypatch.setattr(engine, 'check_in_account', runner)
+	with pytest.raises(SystemExit) as result:
+		await checkin_october.main()
+	assert result.value.code == 1
+	assert [call.args[1] for call in runner.await_args_list] == [0, 1, 4]
+	message = sender.call_args.args[1]
+	assert '签到结果：1/3 成功' in message
+	assert '失败：2 个' in message
+	assert '未执行：2 个（user-2、user-3）' in message
+	assert '手动验证' in message and '等待平台解除限制' in message
+
+
 @pytest.mark.parametrize('legacy_input', [None, False, True])
 def test_full_dispatch_uses_october_entrypoint_with_legacy_muse_input(legacy_input):
 	import os
