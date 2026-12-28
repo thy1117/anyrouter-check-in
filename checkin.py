@@ -56,10 +56,12 @@ from utils.proxy import (
 	ProxyNodeAllocator,
 	ProxyNodeSwitchError,
 	active_proxy_node,
+	get_current_mihomo_node,
 	get_mihomo_nodes,
 	get_playwright_proxy,
 	get_proxy_server,
 	probe_proxy_ip,
+	switch_mihomo_node,
 )
 from utils.xiaobai_token_state import TokenStateError, create_xiaobai_token_state, mask_tokens
 
@@ -3031,7 +3033,35 @@ async def _91token_aliyun_captcha_token(page, purpose: str, config: dict) -> str
 	raise ValueError(f'91Token Aliyun captcha incomplete ({last_error}); no check-in submitted')
 
 
-async def _91token_turnstile_token(page, config: dict) -> str:
+_91TOKEN_SIGN_IN_URL = 'https://91token.com/sign-in'
+
+
+def _91token_turnstile_rejected(error: str) -> bool:
+	"""Cloudflare 600* and a stalled checkbox both mean this exit should not be reused."""
+	return 'Turnstile failed - 600' in error or 'Turnstile challenge stalled' in error
+
+
+def _rotate_91token_rejected_exit(account: AccountConfig) -> None:
+	"""Retire the exit Cloudflare just rejected and switch Mihomo before the next widget."""
+	if _PROXY_ALLOCATOR is None or not account.name:
+		return
+	current = get_current_mihomo_node()
+	if not current:
+		return
+	try:
+		replacement = _PROXY_ALLOCATOR.replace(account.provider, account.name, current)
+	except ProxyNodeSwitchError as exc:
+		print(f'[WARN] {account.name}: 91Token exit was not replaced: {exc}')
+		return
+	if not replacement or replacement == current:
+		return
+	if switch_mihomo_node(replacement):
+		print(f'[INFO] {account.name}: Rotated 91Token exit from "{current}" to "{replacement}"')
+		return
+	print(f'[WARN] {account.name}: Failed to switch 91Token exit to "{replacement}"')
+
+
+async def _91token_turnstile_token(page, config: dict, account: AccountConfig, *, timeout_ms: int) -> str:
 	site_key = str(config.get('turnstile_site_key') or '').strip()
 	if not site_key:
 		raise ValueError('91Token Turnstile settings are invalid; no verification submitted')
@@ -3043,9 +3073,14 @@ async def _91token_turnstile_token(page, config: dict) -> str:
 			mask_tokens(token)
 			return token
 		last_error = error or last_error
-		if attempt < 3:
-			print(f'[WARN] 91Token Turnstile retry ({attempt}/3): {last_error}')
-			await asyncio.sleep(GOROUTER_TURNSTILE_RETRY_DELAY_SECONDS)
+		if attempt >= 3:
+			break
+		print(f'[WARN] 91Token Turnstile retry ({attempt}/3): {last_error}')
+		if '600' in str(last_error):
+			_rotate_91token_rejected_exit(account)
+		await page.goto(_91TOKEN_SIGN_IN_URL, wait_until='domcontentloaded', timeout=timeout_ms)
+		await wait_for_waf_ready(page, timeout_ms)
+		await asyncio.sleep(GOROUTER_TURNSTILE_RETRY_DELAY_SECONDS)
 	raise ValueError(f'91Token Turnstile incomplete ({last_error}); no check-in submitted')
 
 
@@ -3158,9 +3193,13 @@ def _finalize_91token_proxy_allocation(
 	success, _before, after = result
 	if not isinstance(after, dict):
 		return
+	error = str(after.get(CHECK_IN_ERROR_KEY, ''))
 	if after.get('check_in_submitted') is False:
-		_PROXY_ALLOCATOR.release(account.provider, account.name)
-	elif not success and '该 IP 今天已经签到过了' in str(after.get(CHECK_IN_ERROR_KEY, '')):
+		if _91token_turnstile_rejected(error):
+			_PROXY_ALLOCATOR.quarantine(account.provider, account.name)
+		else:
+			_PROXY_ALLOCATOR.release(account.provider, account.name)
+	elif not success and '该 IP 今天已经签到过了' in error:
 		_PROXY_ALLOCATOR.quarantine(account.provider, account.name)
 
 
@@ -3261,7 +3300,9 @@ async def _run_91token_check_in_impl(
 							if aliyun:
 								login_token = await _91token_aliyun_captcha_token(client.page, 'login', config)
 							elif captcha_provider == 'turnstile':
-								login_token = await _91token_turnstile_token(client.page, config)
+								login_token = await _91token_turnstile_token(
+									client.page, config, account, timeout_ms=settings.wait_timeout_ms
+								)
 						access_token, session_id, user = await _91token_dashboard_login(
 							client, username, password, config, captcha_token=login_token
 						)
@@ -3319,7 +3360,9 @@ async def _run_91token_check_in_impl(
 							raise ValueError('暂不支持当前签到配置，签到未提交')
 						token = await _91token_aliyun_captcha_token(client.page, 'checkin', config)
 					elif captcha_provider == 'turnstile':
-						token = await _91token_turnstile_token(client.page, config)
+						token = await _91token_turnstile_token(
+							client.page, config, account, timeout_ms=settings.wait_timeout_ms
+						)
 					else:
 						token = await _91token_captcha_token(client, f'{checkin_path}/captcha')
 				except ValueError as exc:
@@ -3377,7 +3420,8 @@ async def _run_91token_check_in_impl(
 			context = await launch_login_context(settings, use_proxy=use_proxy)
 			page = await context.new_page()
 			await prepare_browser_page(page)
-			await page.goto('https://91token.com/', wait_until='domcontentloaded', timeout=settings.wait_timeout_ms)
+			entry_url = _91TOKEN_SIGN_IN_URL if captcha_provider == 'turnstile' else 'https://91token.com/'
+			await page.goto(entry_url, wait_until='domcontentloaded', timeout=settings.wait_timeout_ms)
 			await wait_for_waf_ready(page, settings.wait_timeout_ms)
 			kind = 'Aliyun captcha' if captcha_provider == 'aliyun' else 'Turnstile'
 			print(f'[INFO] {account.name or "91Token"}: Browser {kind} session enabled')

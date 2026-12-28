@@ -708,7 +708,7 @@ async (options) => {
 	document.getElementById('checkin-turnstile-host')?.remove();
 	const host = document.createElement('div');
 	host.id = 'checkin-turnstile-host';
-	host.style.cssText = 'position:fixed;left:24px;top:24px;z-index:2147483647;background:#fff;padding:4px';
+	host.style.cssText = 'position:fixed;left:24px;top:24px;z-index:2147483647;width:300px;height:65px;background:#fff';
 	document.body.appendChild(host);
 	window.__checkinTurnstile = {token: '', error: ''};
 	const widgetId = window.turnstile.render(host, {
