@@ -3037,7 +3037,7 @@ async def _91token_turnstile_token(page, config: dict) -> str:
 		raise ValueError('91Token Turnstile settings are invalid; no verification submitted')
 	last_error = 'Turnstile token was not obtained'
 	for attempt in range(1, 4):
-		token, error = await solve_turnstile_in_page(page, site_key)
+		token, error = await solve_turnstile_in_page(page, site_key, continue_after_error=True, timeout_ms=30_000)
 		await reset_turnstile_in_page(page)
 		if isinstance(token, str) and re.fullmatch(r'[!-~]+', token):
 			mask_tokens(token)
@@ -3045,6 +3045,7 @@ async def _91token_turnstile_token(page, config: dict) -> str:
 		last_error = error or last_error
 		if attempt < 3:
 			print(f'[WARN] 91Token Turnstile retry ({attempt}/3): {last_error}')
+			await asyncio.sleep(GOROUTER_TURNSTILE_RETRY_DELAY_SECONDS)
 	raise ValueError(f'91Token Turnstile incomplete ({last_error}); no check-in submitted')
 
 
