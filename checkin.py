@@ -2877,9 +2877,18 @@ def resolve_account_proxy_node(account: AccountConfig, provider_config, provider
 			raise ProxyNodeSwitchError(f'{account.provider} requires a proxy with a verified distinct exit IP')
 		return None
 	nodes = get_mihomo_nodes()
+	if account.provider == '91token' and _91token_proxy_allowlist():
+		allowed = set(_91token_proxy_allowlist())
+		nodes = [node for node in nodes if node in allowed]
+		if len(nodes) == 1:
+			return nodes[0]
 	if not nodes:
 		if requires_distinct_ip:
-			raise ProxyNodeSwitchError(f'{account.provider} proxy node pool is unavailable')
+			raise ProxyNodeSwitchError(
+				f'{account.provider} residential proxy node is not in the Mihomo pool'
+				if account.provider == '91token' and _91token_proxy_allowlist()
+				else f'{account.provider} proxy node pool is unavailable'
+			)
 		return None
 	if _PROXY_ALLOCATOR is None or _PROXY_ALLOCATOR.nodes != nodes:
 		_PROXY_ALLOCATOR = ProxyNodeAllocator(nodes)
@@ -3036,6 +3045,11 @@ async def _91token_aliyun_captcha_token(page, purpose: str, config: dict) -> str
 _91TOKEN_SIGN_IN_URL = 'https://91token.com/sign-in'
 
 
+def _91token_proxy_allowlist() -> list[str]:
+	"""Named Mihomo nodes that 91Token may use. Empty means the normal distinct-IP pool."""
+	return [item.strip() for item in os.getenv('CHECKIN_91TOKEN_PROXY_NODES', '').split(',') if item.strip()]
+
+
 def _91token_turnstile_rejected(error: str) -> bool:
 	"""Cloudflare 600* and a stalled checkbox both mean this exit should not be reused."""
 	return 'Turnstile failed - 600' in error or 'Turnstile challenge stalled' in error
@@ -3043,6 +3057,8 @@ def _91token_turnstile_rejected(error: str) -> bool:
 
 def _rotate_91token_rejected_exit(account: AccountConfig) -> None:
 	"""Retire the exit Cloudflare just rejected and switch Mihomo before the next widget."""
+	if len(_91token_proxy_allowlist()) == 1:
+		return
 	if _PROXY_ALLOCATOR is None or not account.name:
 		return
 	current = get_current_mihomo_node()

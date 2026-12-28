@@ -123,6 +123,7 @@ jobs:
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
         PROXY_SUBSCRIPTION_URL_2: ${{ secrets.PROXY_SUBSCRIPTION_URL_2 }}
         PROXY_NODES: ${{ secrets.PROXY_NODES }}
+        PROXY_NODES_EXTRA: ${{ secrets.PROXY_HOME_SOCKS }}
         MIHOMO_VERSION: v1.19.27
         PROXY_REQUIRED: true
       run: bash scripts/setup_mihomo_proxy.sh
@@ -142,6 +143,7 @@ jobs:
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
         CHECKIN_WAIT_TIMEOUT_MS: 120000
+        CHECKIN_91TOKEN_PROXY_NODES: ${{ secrets.PROXY_HOME_SOCKS != '' && '家宽' || '' }}
         XIAOBAI_TOKEN_STATE_KEY: ${{ secrets.XIAOBAI_TOKEN_STATE_KEY }}
         XIAOBAI_STATE_GITHUB_TOKEN: ${{ github.token }}
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}

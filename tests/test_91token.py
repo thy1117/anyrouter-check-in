@@ -1192,6 +1192,35 @@ async def test_91token_distinguishes_account_and_ip_checkins(run_91token_http_on
 		assert reason in after['check_in_error']
 
 
+def test_91token_shares_one_named_residential_exit(monkeypatch):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setenv('CHECKIN_91TOKEN_PROXY_NODES', '家宽')
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda: ['Fast-B1-1', '家宽'])
+	provider = AppConfig.load_from_env().providers['91token']
+	first = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1117'}, 0)
+	second = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1118'}, 1)
+
+	assert checkin.resolve_account_proxy_node(first, provider, 0) == '家宽'
+	assert checkin.resolve_account_proxy_node(second, provider, 1) == '家宽'
+
+
+def test_91token_named_residential_exit_must_be_in_the_pool(monkeypatch):
+	from utils.proxy import ProxyNodeSwitchError
+
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setenv('CHECKIN_91TOKEN_PROXY_NODES', '家宽')
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda: ['Fast-B1-1'])
+	provider = AppConfig.load_from_env().providers['91token']
+	account = AccountConfig.from_dict(HTTP_ONLY_ACCOUNT, 0)
+
+	with pytest.raises(ProxyNodeSwitchError, match='residential proxy'):
+		checkin.resolve_account_proxy_node(account, provider, 0)
+
+
 def test_91token_uses_current_slider_endpoints(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)
 	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)

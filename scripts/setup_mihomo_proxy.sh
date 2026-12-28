@@ -4,12 +4,21 @@
 #   PROXY_SUBSCRIPTION_URL    Clash/Mihomo 订阅链接
 #   PROXY_SUBSCRIPTION_URL_2  可选；第二个 Clash/Mihomo 订阅链接，与主订阅合并进 CHECKIN 节点池
 #   PROXY_NODES               换行分隔的 vless://、vmess://、socks:// 或 hysteria2:// 节点（私有 Secret，可与订阅合并）
+#   PROXY_NODES_EXTRA         可选；追加到 PROXY_NODES 的私有节点，用于服务器上的家宽出口
 #   PROXY_TEST_URL          探测目标，默认 https://www.google.com/generate_204
 #   PROXY_REQUIRED          true 时探测失败则退出 1
 #   PROXY_PORT              本地 mixed-port，默认 7890
 #   PROXY_NODE_NAME         可选；固定使用指定节点，避免 url-test 自动选到被目标站拦截的出口
 
 set -euo pipefail
+
+if [[ -n "${PROXY_NODES_EXTRA:-}" ]]; then
+	if [[ -n "${PROXY_NODES:-}" ]]; then
+		PROXY_NODES="${PROXY_NODES}"$'\n'"${PROXY_NODES_EXTRA}"
+	else
+		PROXY_NODES="${PROXY_NODES_EXTRA}"
+	fi
+fi
 
 if [[ -z "${PROXY_SUBSCRIPTION_URL:-}" && -z "${PROXY_SUBSCRIPTION_URL_2:-}" && -z "${PROXY_NODES:-}" ]]; then
 	echo "[INFO] No proxy subscription or node list configured, skip proxy setup"
