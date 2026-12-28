@@ -33,9 +33,17 @@ on:
         type: boolean
         default: false
       proxy_probe_only:
-        description: 'Probe every CHECKIN node for reachability and delay; no account requests or check-ins'
+        description: 'Probe unused CHECKIN exits with a real connection; no account requests or check-ins'
         type: boolean
         default: false
+      known_used_ips:
+        description: 'Comma-separated exit IPs already used today; excluded from the unused-node probe'
+        type: string
+        default: ''
+      checkin_proxy_nodes:
+        description: 'Optional 91Token node allowlist (comma-separated Mihomo names); empty uses the full pool'
+        type: string
+        default: ''
   
 
 # Serialize scheduled/manual runs sharing rotating Bearer credentials.
@@ -59,6 +67,7 @@ jobs:
       DEBUG_MODE: false
       NOTIFY_EVERY_RUN: true
       CHECKIN_TARGET_ACCOUNTS: ${{ inputs.target_accounts }}
+      CHECKIN_91TOKEN_PROXY_NODES: ${{ inputs.checkin_proxy_nodes }}
       # Skip accounts already confirmed successful earlier on the same Asia/Shanghai day.
       CHECKIN_DAILY_STATE_FILE: checkin-state/daily-success.json
       CHECKIN_STATE_GITHUB_TOKEN: ${{ github.token }}
@@ -345,7 +354,7 @@ jobs:
   proxy-node-probe:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.sidrune_checkin_only && !inputs.gorouter_status_only && !inputs.sidrune_exchange_only && !inputs.sheapi_proxy_only && inputs.proxy_probe_only }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment: production
     permissions:
       contents: read
@@ -365,14 +374,26 @@ jobs:
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
         PROXY_SUBSCRIPTION_URL_2: ${{ secrets.PROXY_SUBSCRIPTION_URL_2 }}
         PROXY_NODES: ${{ secrets.PROXY_NODES }}
+        PROXY_NODES_EXTRA: ${{ secrets.PROXY_HOME_SOCKS }}
         PROXY_TEST_URL: https://www.gstatic.com/generate_204
         MIHOMO_VERSION: v1.19.27
         PROXY_REQUIRED: true
       run: bash scripts/setup_mihomo_proxy.sh
-    - name: 逐个探测节点连通性与延迟（不签到）
+    - name: 读取今日已占用出口（不修改分配记录）
+      uses: actions/cache/restore@v5
+      with:
+        path: .proxy_assignments.json
+        key: glados-proxy-assignments-probe-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          glados-proxy-assignments-
+    - name: 探测未占用节点的真实出口（不签到）
       env:
         PYTHONUNBUFFERED: '1'
-      run: uv run python -m scripts.probe_proxy_nodes
+        PYTHONIOENCODING: utf-8
+        PROXY_KNOWN_USED_IPS: ${{ inputs.known_used_ips }}
+        PROXY_EXIT_REQUIRED: '7'
+        PROXY_EXIT_TARGET: '14'
+      run: uv run python -m scripts.probe_proxy_nodes --exit
     - name: 保存节点探测结果
       uses: actions/upload-artifact@v4
       with:
