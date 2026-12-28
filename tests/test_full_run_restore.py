@@ -31,6 +31,7 @@ async def test_provider_limits_pause_only_remaining_accounts_in_round(monkeypatc
 		side_effect=[
 			(False, None, {'check_in_error': '91Token dashboard login: 91Token Turnstile incomplete (600010)'}),
 			(False, None, {'check_in_error': 'Check-in failed - 该 IP 签到账号数量过多，请稍后再试'}),
+			(False, None, {'check_in_error': '91Token dashboard login: 91Token Turnstile incomplete (600010)'}),
 			(True, None, None),
 		]
 	)
@@ -38,12 +39,12 @@ async def test_provider_limits_pause_only_remaining_accounts_in_round(monkeypatc
 	with pytest.raises(SystemExit) as result:
 		await checkin_october.main()
 	assert result.value.code == 1
-	assert [call.args[1] for call in runner.await_args_list] == [0, 1, 4]
+	assert [call.args[1] for call in runner.await_args_list] == [0, 1, 2, 4]
 	message = sender.call_args.args[1]
-	assert '签到结果：1/3 成功' in message
-	assert '失败：2 个' in message
-	assert '未执行：2 个（user-2、user-3）' in message
-	assert '手动验证' in message and '等待平台解除限制' in message
+	assert '签到结果：1/4 成功' in message
+	assert '失败：3 个' in message
+	assert '未执行：1 个（user-3）' in message
+	assert '手动验证' not in message and '等待平台解除限制' in message
 
 
 @pytest.mark.parametrize('legacy_input', [None, False, True])

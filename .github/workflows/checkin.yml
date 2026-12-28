@@ -143,7 +143,6 @@ jobs:
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
         CHECKIN_WAIT_TIMEOUT_MS: 120000
-        CHECKIN_91TOKEN_PROXY_NODES: ${{ secrets.PROXY_HOME_SOCKS != '' && '家宽' || '' }}
         XIAOBAI_TOKEN_STATE_KEY: ${{ secrets.XIAOBAI_TOKEN_STATE_KEY }}
         XIAOBAI_STATE_GITHUB_TOKEN: ${{ github.token }}
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}

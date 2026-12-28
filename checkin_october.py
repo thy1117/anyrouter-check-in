@@ -230,9 +230,7 @@ async def main() -> None:
 
 				if not success:
 					error = october.resolve_check_in_error(user_info_before, user_info_after)
-					if account.provider == '91token' and '91Token Turnstile incomplete' in error:
-						paused[account.provider] = '91Token 人机验证未完成，请在官网手动验证并签到'
-					elif account.provider == 'sheapi' and '该 IP 签到账号数量过多' in error:
+					if account.provider == 'sheapi' and '该 IP 签到账号数量过多' in error:
 						paused[account.provider] = 'SheApi 已达到 IP 签到账号上限，请等待平台解除限制'
 					notification_content.append(f'❌ {account_name} · {error}')
 					need_notify = True

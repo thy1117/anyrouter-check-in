@@ -384,7 +384,7 @@ Zero.cat（`https://zero.cat/profile`）使用 NewAPI 的个人访问令牌（`a
 
 若站点使用旧版拼图，脚本仍走原来的 HTTP 流程：完成 `/api/captcha/login` 拼图验证后登录，未签到时再解 `/api/user/daily-reward/captcha` 领奖拼图。高光、低纹理拼块在颜色匹配不明确时使用缺口轮廓匹配，仍拒绝重复缺口；每次获取验证码前等待 5 秒。拼图不明确、响应无效、验证失败（含 HTTP 429）或令牌过期时停止，不猜测重试。
 
-91Token 默认通过 Mihomo 代理池为每个账号分配实测互异的公网出口 IP。`CHECKIN_91TOKEN_PROXY_NODES=家宽` 时，全部账号改走服务器上的家宽出口，不再要求互异 IP。未提交签到时释放出口占用。Turnstile 报 `600*`，或同 IP 当日已签到时，将该出口标入 24 小时冷却，避免后续账号重复使用被拒绝的节点。挑战卡住不冷却出口。个人访问令牌仍仅保存在原有 GitHub Secret 中。
+91Token 使用 Mihomo 的 `CHECKIN` 节点池。池子同时挂载 `PROXY_SUBSCRIPTION_URL` 和 `PROXY_SUBSCRIPTION_URL_2`，服务器家宽只是其中的一个节点。每个账号领取一个实测互异的公网出口 IP，同一个 IP 在 24 小时内不会分给第二个 91Token 账号。未提交签到时释放出口占用。Turnstile 报 `600*`，或同 IP 当日已签到时，将该出口标入 24 小时冷却。挑战卡住不冷却出口，后续账号继续换未使用的节点。个人访问令牌仍仅保存在原有 GitHub Secret 中。
 
 ### Kapibala
 
