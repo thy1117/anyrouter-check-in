@@ -32,6 +32,10 @@ on:
         description: 'Verify and allocate seven distinct SheApi exit IPs; no account requests or check-ins'
         type: boolean
         default: false
+      proxy_probe_only:
+        description: 'Probe every CHECKIN node for reachability and delay; no account requests or check-ins'
+        type: boolean
+        default: false
   
 
 # Serialize scheduled/manual runs sharing rotating Bearer credentials.
@@ -41,7 +45,7 @@ concurrency:
 
 jobs:
   checkin:
-    if: ${{ github.event_name != 'workflow_dispatch' || !(inputs.gorouter_status_only || inputs.sheapi_proxy_only || inputs.sidrune_exchange_only || inputs.sidrune_checkin_only) }}
+    if: ${{ github.event_name != 'workflow_dispatch' || !(inputs.gorouter_status_only || inputs.sheapi_proxy_only || inputs.proxy_probe_only || inputs.sidrune_exchange_only || inputs.sidrune_checkin_only) }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -337,6 +341,49 @@ jobs:
         PROVIDERS: ${{ secrets.PROVIDERS }}
         EXTRA_PROVIDERS: ${{ secrets.EXTRA_PROVIDERS }}
       run: xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run python -m scripts.check_gorouter
+
+  proxy-node-probe:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.sidrune_checkin_only && !inputs.gorouter_status_only && !inputs.sidrune_exchange_only && !inputs.sheapi_proxy_only && inputs.proxy_probe_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      with:
+        version: "latest"
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+    - run: uv sync --frozen --no-dev
+    - name: 配置生产节点池（不加载账号凭据）
+      env:
+        PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
+        PROXY_SUBSCRIPTION_URL_2: ${{ secrets.PROXY_SUBSCRIPTION_URL_2 }}
+        PROXY_NODES: ${{ secrets.PROXY_NODES }}
+        PROXY_TEST_URL: https://www.gstatic.com/generate_204
+        MIHOMO_VERSION: v1.19.27
+        PROXY_REQUIRED: true
+      run: bash scripts/setup_mihomo_proxy.sh
+    - name: 逐个探测节点连通性与延迟（不签到）
+      env:
+        PYTHONUNBUFFERED: '1'
+      run: uv run python -m scripts.probe_proxy_nodes
+    - name: 保存节点探测结果
+      uses: actions/upload-artifact@v4
+      with:
+        name: proxy-node-probe
+        path: proxy-node-probe.json
+        retention-days: 2
+        if-no-files-found: error
+    - name: 停止节点检测代理
+      if: always()
+      run: bash scripts/stop_mihomo_proxy.sh
+
   sidrune-checkin-test:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.sidrune_checkin_only }}
     runs-on: ubuntu-latest

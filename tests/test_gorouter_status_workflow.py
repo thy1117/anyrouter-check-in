@@ -8,7 +8,7 @@ WORKFLOW = Path('.github/workflows/checkin.yml')
 
 
 def test_gorouter_status_dispatch_is_isolated_and_read_only():
-	config = yaml.safe_load(WORKFLOW.read_text())
+	config = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
 	trigger = config.get('on') or config.get(True)
 	assert trigger['workflow_dispatch']['inputs']['gorouter_status_only']['default'] is False
 	assert 'inputs.gorouter_status_only' in config['jobs']['checkin']['if']
@@ -45,7 +45,7 @@ def _workflow_job_runs(job_if, flags):
 
 @pytest.mark.parametrize('values', product([False, True], repeat=4))
 def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
-	config = yaml.safe_load(WORKFLOW.read_text())
+	config = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
 	flags = dict(
 		zip(
 			(
@@ -53,8 +53,9 @@ def test_gorouter_status_only_excludes_every_conflicting_dispatch_job(values):
 				'gorouter_status_only',
 				'sidrune_exchange_only',
 				'sheapi_proxy_only',
+				'proxy_probe_only',
 			),
-			values,
+			(*values, False),
 		)
 	)
 
