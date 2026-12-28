@@ -21,10 +21,32 @@ ECHO_URLS = ('https://checkip.amazonaws.com', 'https://1.1.1.1/cdn-cgi/trace')
 SHARED_MARKERS = ('Balancer', 'Fast-B', 'Download', 'TLS-S')
 
 
-def controller(path: str) -> dict:
+def controller(path: str, timeout: int = 30) -> dict:
 	url = f'http://127.0.0.1:{CONTROLLER_PORT}{path}'
-	with urllib.request.urlopen(url, timeout=30) as response:
+	with urllib.request.urlopen(url, timeout=timeout) as response:
 		return json.loads(response.read().decode('utf-8'))
+
+
+def alive_node_names(nodes: list[str]) -> set[str] | None:
+	"""Return nodes that answer a short delay test. None means the filter is off or unavailable."""
+	if os.getenv('PROXY_EXIT_ALIVE_ONLY', '').strip() not in {'1', 'true', 'TRUE'}:
+		return None
+	encoded_url = urllib.parse.quote(TEST_URL, safe='')
+	try:
+		delays = controller(f'/group/CHECKIN/delay?url={encoded_url}&timeout={TIMEOUT_MS}', timeout=90)
+	except (OSError, ValueError, json.JSONDecodeError):
+		print('alive prefilter unavailable; probing every node', flush=True)
+		return None
+	if not isinstance(delays, dict):
+		print('alive prefilter unavailable; probing every node', flush=True)
+		return None
+	alive = set()
+	for name in nodes:
+		delay = delays.get(name)
+		if isinstance(delay, (int, float)) and not isinstance(delay, bool) and delay > 0:
+			alive.add(name)
+	print(f'reachable {len(alive)}/{len(nodes)}', flush=True)
+	return alive
 
 
 def checkin_nodes() -> list[str]:
@@ -167,12 +189,18 @@ def probe_exits() -> None:
 		state = {}
 	used = used_exit_ips(state, extra=os.getenv('PROXY_KNOWN_USED_IPS', ''))
 	print(f'occupied exits {len(used)}', flush=True)
+	ordered = exit_probe_order(checkin_nodes())
+	alive = alive_node_names(ordered)
 	observations = []
 	unreachable = []
 	duplicates = []
-	for name in exit_probe_order(checkin_nodes()):
+	for name in ordered:
 		if len(take_unused(observations, used, target)) >= target:
 			break
+		if alive is not None and name not in alive:
+			unreachable.append(name)
+			print(f'UNREACHABLE\t{name}\tdelay', flush=True)
+			continue
 		if not switch_mihomo_node(name) or get_current_mihomo_node() != name:
 			unreachable.append(name)
 			print(f'UNREACHABLE\t{name}\tswitch failed', flush=True)
@@ -194,6 +222,7 @@ def probe_exits() -> None:
 		'mode': 'exit',
 		'echo_urls': list(ECHO_URLS),
 		'occupied_exit_count': len(used),
+		'reachable_count': None if alive is None else len(alive),
 		'probed_count': len(observations) + len(unreachable),
 		'unused_count': len(unused),
 		'unused': unused,

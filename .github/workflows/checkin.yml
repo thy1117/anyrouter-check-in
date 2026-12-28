@@ -40,6 +40,10 @@ on:
         description: 'Comma-separated exit IPs already used today; excluded from the unused-node probe'
         type: string
         default: ''
+      extra_subscription_only:
+        description: 'Load only PROXY_SUBSCRIPTION_URL_3. Does not change the normal two-subscription pool unless selected'
+        type: boolean
+        default: false
       checkin_proxy_nodes:
         description: 'Optional 91Token node allowlist (comma-separated Mihomo names); empty uses the full pool'
         type: string
@@ -133,10 +137,10 @@ jobs:
 
     - name: 配置 Mihomo 代理池
       env:
-        PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
-        PROXY_SUBSCRIPTION_URL_2: ${{ secrets.PROXY_SUBSCRIPTION_URL_2 }}
-        PROXY_NODES: ${{ secrets.PROXY_NODES }}
-        PROXY_NODES_EXTRA: ${{ secrets.PROXY_HOME_SOCKS }}
+        PROXY_SUBSCRIPTION_URL: ${{ inputs.extra_subscription_only && secrets.PROXY_SUBSCRIPTION_URL_3 || secrets.PROXY_SUBSCRIPTION_URL }}
+        PROXY_SUBSCRIPTION_URL_2: ${{ inputs.extra_subscription_only == false && secrets.PROXY_SUBSCRIPTION_URL_2 || '' }}
+        PROXY_NODES: ${{ inputs.extra_subscription_only == false && secrets.PROXY_NODES || '' }}
+        PROXY_NODES_EXTRA: ${{ inputs.extra_subscription_only == false && secrets.PROXY_HOME_SOCKS || '' }}
         MIHOMO_VERSION: v1.19.27
         PROXY_REQUIRED: true
       run: bash scripts/setup_mihomo_proxy.sh
@@ -371,10 +375,10 @@ jobs:
     - run: uv sync --frozen --no-dev
     - name: 配置生产节点池（不加载账号凭据）
       env:
-        PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
-        PROXY_SUBSCRIPTION_URL_2: ${{ secrets.PROXY_SUBSCRIPTION_URL_2 }}
-        PROXY_NODES: ${{ secrets.PROXY_NODES }}
-        PROXY_NODES_EXTRA: ${{ secrets.PROXY_HOME_SOCKS }}
+        PROXY_SUBSCRIPTION_URL: ${{ inputs.extra_subscription_only && secrets.PROXY_SUBSCRIPTION_URL_3 || secrets.PROXY_SUBSCRIPTION_URL }}
+        PROXY_SUBSCRIPTION_URL_2: ${{ inputs.extra_subscription_only == false && secrets.PROXY_SUBSCRIPTION_URL_2 || '' }}
+        PROXY_NODES: ${{ inputs.extra_subscription_only == false && secrets.PROXY_NODES || '' }}
+        PROXY_NODES_EXTRA: ${{ inputs.extra_subscription_only == false && secrets.PROXY_HOME_SOCKS || '' }}
         PROXY_TEST_URL: https://www.gstatic.com/generate_204
         MIHOMO_VERSION: v1.19.27
         PROXY_REQUIRED: true
@@ -391,10 +395,12 @@ jobs:
         PYTHONUNBUFFERED: '1'
         PYTHONIOENCODING: utf-8
         PROXY_KNOWN_USED_IPS: ${{ inputs.known_used_ips }}
-        PROXY_EXIT_REQUIRED: '7'
-        PROXY_EXIT_TARGET: '14'
+        PROXY_EXIT_ALIVE_ONLY: ${{ inputs.extra_subscription_only && '1' || '0' }}
+        PROXY_EXIT_REQUIRED: ${{ inputs.extra_subscription_only && '1' || '7' }}
+        PROXY_EXIT_TARGET: ${{ inputs.extra_subscription_only && '8' || '14' }}
       run: uv run python -m scripts.probe_proxy_nodes --exit
     - name: 保存节点探测结果
+      if: always()
       uses: actions/upload-artifact@v4
       with:
         name: proxy-node-probe
