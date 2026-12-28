@@ -3051,11 +3051,11 @@ def _91token_proxy_allowlist() -> list[str]:
 
 
 def _91token_turnstile_rejected(error: str) -> bool:
-	"""Reserve an exit after Cloudflare 600* or a stalled widget.
+	"""Reserve an exit after any Turnstile failure, including 600*, 300*, stalls and render errors.
 
 	One public IP can check in only one account per day, so a later account must not reuse it.
 	"""
-	return 'Turnstile failed - 600' in error or 'stalled' in error
+	return 'Turnstile' in error
 
 
 def _rotate_91token_rejected_exit(account: AccountConfig) -> None:

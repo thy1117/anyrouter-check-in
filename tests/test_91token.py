@@ -913,6 +913,8 @@ def test_91token_rotation_continues_when_the_switch_fails(monkeypatch, tmp_path)
 	'error',
 	[
 		'91Token Turnstile incomplete (Turnstile failed - 600010); no check-in submitted',
+		'91Token Turnstile incomplete (Turnstile failed - 300030); no check-in submitted',
+		'91Token Turnstile incomplete (Turnstile render failed - Page.evaluate: Error: api.js failed)',
 	],
 )
 def test_91token_quarantines_a_rejected_turnstile_exit(monkeypatch, tmp_path, error):
