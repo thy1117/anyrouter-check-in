@@ -176,9 +176,9 @@ Muse 手动触发和每天三次调度共用正常签到入口，使用原有浏
 
 AnyRouter（`https://anyrouter.top/profile`）使用个人访问令牌 `access_token` 和用户 ID `api_user`，保存在 production 环境的 `ANYROUTER_ACCOUNTS` Secret；账号名保持 `AnyRouter`。旧 `/api/user/sign_in` 已返回 404，生产入口改用当前适配器，在页面内调用新版 API。
 
-先读取 `/api/user/self`，核对返回 ID 与配置一致，再查询 `GET /api/user/checkin?month=YYYY-MM`。`stats.checked_in_today` 已为 `true` 时直接成功；否则最多提交一次 `POST /api/user/checkin`，随后只用 GET 确认，不能因超时或状态不明重复领奖。仅确认身份或收到 HTTP 200 不算签到成功，余额不增加也不影响已确认的今日签到。
+先读取 `/api/user/self`，核对返回 ID 与配置一致，再查询 `GET /api/user/checkin?month=YYYY-MM`。`stats.checked_in_today` 已为 `true` 时直接成功；否则先读 `/api/status` 的 `turnstile_check` 与 `turnstile_site_key`。验证开启时在页面内渲染同一 sitekey 的 Turnstile，把 token 作为 `?turnstile=` 提交一次；关闭时不请求验证码。随后只用 GET 确认，不能因超时或状态不明重复领奖。仅确认身份或收到 HTTP 200 不算签到成功，余额不增加也不影响已确认的今日签到。
 
-2026-11-30 官方 `/api/status` 的 `checkin_enabled` 为 `true`、`turnstile_check` 为 `false`，因此不请求 Turnstile。网站验证页、身份不匹配、认证拒绝或签到状态未确认均停止并报告失败；不输出令牌、Cookie 或接口原文。其他站点保留各自验证码配置和流程。
+网站验证页、身份不匹配、认证拒绝、Turnstile 未完成或签到状态未确认均停止并报告失败；不输出令牌、Cookie 或接口原文。其他站点保留各自验证码配置和流程。
 
 
 - 脚本每天北京时间 03:07、09:07、15:07、21:07 各触发一次；GitHub Actions 的定时任务是尽力而为，可能延迟数小时甚至跳过，多跑几次用于提高命中率（重复签到会被判定为「今日已签到」，不会有副作用）
