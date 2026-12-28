@@ -796,6 +796,36 @@ def parse_gorouter_checkin_status(status_code: int, body: str) -> tuple[bool, st
 	return stats.get('checked_in_today') is True, None
 
 
+def parse_newapi_turnstile_settings(status_code: int, body: str) -> tuple[bool | None, str, str | None]:
+	"""Parse NewAPI ``GET /api/status`` Turnstile flags.
+
+	Returns ``(required, site_key, error)``. ``required`` is None when the
+	payload does not include a boolean ``turnstile_check``. ``error`` is set for
+	unreadable responses and when Turnstile is enabled without a site key.
+	"""
+	if status_code != 200:
+		return None, '', f'Public site status failed - HTTP {status_code}'
+
+	try:
+		payload = json.loads(body)
+	except json.JSONDecodeError:
+		return None, '', 'Public site status failed - invalid JSON'
+
+	data = payload.get('data') if isinstance(payload, dict) and payload.get('success') is True else None
+	if not isinstance(data, dict):
+		return None, '', 'Public site status failed - invalid response'
+
+	required = data.get('turnstile_check')
+	if not isinstance(required, bool):
+		return None, '', None
+
+	site_key = data.get('turnstile_site_key')
+	key = site_key.strip() if isinstance(site_key, str) else ''
+	if required and not key:
+		return True, '', 'Turnstile is enabled but the site key is missing'
+	return required, key, None
+
+
 def parse_gorouter_checkin_result(status_code: int, body: str) -> tuple[bool, bool, str | None]:
 	"""解析 ``POST /api/user/checkin`` 结果，返回 (成功, 需要重试 Turnstile, 错误)。
 
@@ -2338,7 +2368,11 @@ async def _check_in_in_authenticated_page(
 	turnstile_site_key: str | None = None,
 	expected_user_id: str | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
-	"""Read identity and daily status, submit at most once, then confirm with GETs."""
+	"""Read identity and daily status, submit at most once, then confirm with GETs.
+
+	AnyRouter honors live ``GET /api/status`` Turnstile flags before the single
+	POST so the site can toggle verification without a hardcoded site key.
+	"""
 	status, body = await request_in_page(page, provider_config.user_info_path, headers=headers)
 	user_info_before = parse_user_info_response(status, body)
 	if not user_info_before.get('success'):
@@ -2375,6 +2409,27 @@ async def _check_in_in_authenticated_page(
 		except Exception as exc:
 			after = {'success': False, 'balance_read_error': type(exc).__name__}
 		return True, user_info_before, {**after, 'checked_in_today': True}
+
+	if provider_config.name == 'anyrouter' and not turnstile_required:
+		status, body = await request_in_page(page, '/api/status', headers=headers)
+		detected, detected_key, settings_error = parse_newapi_turnstile_settings(status, body)
+		if detected is True:
+			if settings_error:
+				print(f'[FAILED] {account_name}: {settings_error}')
+				return (
+					False,
+					user_info_before,
+					{
+						**(attach_check_in_error(user_info_before, settings_error) or {}),
+						'check_in_phase': 'not_submitted',
+						'check_in_submitted': False,
+					},
+				)
+			turnstile_required = True
+			turnstile_site_key = detected_key
+			print(f'[INFO] {account_name}: AnyRouter check-in requires Turnstile')
+		elif settings_error:
+			print(f'[WARN] {account_name}: {settings_error}; submitting without a Turnstile token')
 
 	sign_in_path = provider_config.sign_in_path or provider_config.check_in_status_path
 	last_error = None
