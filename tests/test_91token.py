@@ -617,6 +617,250 @@ async def test_91token_aliyun_never_falls_back_to_legacy_puzzle(monkeypatch, run
 	context.close.assert_awaited_once()
 
 
+TURNSTILE_SITE_KEY = '0x4AAAAAApublic'
+TURNSTILE_STATUS = {
+	'captcha_provider': 'turnstile',
+	'turnstile_check': True,
+	'turnstile_site_key': TURNSTILE_SITE_KEY,
+	'aliyun_captcha_enabled': False,
+	'password_login_enabled': True,
+	'password_login_encryption_enabled': False,
+	'login_captcha_required': True,
+	'checkin_captcha_required': True,
+}
+
+
+def test_91token_captcha_provider_follows_the_site_picker():
+	assert checkin._91token_captcha_provider({'captcha_provider': 'Turnstile'}) == 'turnstile'
+	assert (
+		checkin._91token_captcha_provider(
+			{'captcha_provider': 'slider', 'turnstile_check': True, 'turnstile_site_key': 'k'}
+		)
+		== 'slider'
+	)
+	assert (
+		checkin._91token_captcha_provider(
+			{
+				'captcha_provider': 'other',
+				'aliyun_captcha_enabled': True,
+				'turnstile_check': True,
+				'turnstile_site_key': 'k',
+			}
+		)
+		== 'aliyun'
+	)
+	assert checkin._91token_captcha_provider({'turnstile_check': True, 'turnstile_site_key': ' k '}) == 'turnstile'
+	assert checkin._91token_captcha_provider({'turnstile_check': True, 'turnstile_site_key': ' '}) == 'slider'
+	assert checkin._91token_captcha_provider({}) == 'slider'
+
+
+@pytest.fixture
+def run_91token_turnstile(monkeypatch):
+	monkeypatch.delenv('CHECKIN_91TOKEN_LOGINS', raising=False)
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setenv('CHECKIN_91TOKEN_LOGINS', json.dumps(LOGIN_SECRET))
+	monkeypatch.setattr(checkin, '_PROXY_ALLOCATOR', None)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
+
+	class FixedDatetime(datetime):
+		@classmethod
+		def now(cls, tz=None):
+			return cls(2026, 10, 31, 16, 15, tzinfo=UTC).astimezone(tz)
+
+	monkeypatch.setattr(checkin, 'datetime', FixedDatetime)
+	page = type('Page', (), {'goto': AsyncMock()})()
+	context = type('Context', (), {'new_page': AsyncMock(return_value=page), 'close': AsyncMock()})()
+	monkeypatch.setattr(checkin, 'launch_login_context', AsyncMock(return_value=context))
+	monkeypatch.setattr(
+		checkin, 'load_browser_login_settings', lambda *a, **kw: type('S', (), {'wait_timeout_ms': 1000})()
+	)
+	monkeypatch.setattr(checkin, 'prepare_browser_page', AsyncMock())
+	monkeypatch.setattr(checkin, 'wait_for_waf_ready', AsyncMock())
+	monkeypatch.setattr(checkin, 'reset_turnstile_in_page', AsyncMock())
+	monkeypatch.setattr(
+		checkin, 'solve_aliyun_captcha_in_page', AsyncMock(side_effect=AssertionError('Aliyun captcha is not active'))
+	)
+	monkeypatch.setattr(
+		'captcha_ocr.slider.solve_challenge', Mock(side_effect=AssertionError('slider puzzle is not active'))
+	)
+	solve = AsyncMock(side_effect=[('login-turnstile-token', None), ('checkin-turnstile-token', None)])
+	monkeypatch.setattr(checkin, 'solve_turnstile_in_page', solve)
+
+	status_client = httpx.AsyncClient
+	status_settings = dict(TURNSTILE_STATUS)
+
+	def make_client(**kwargs):
+		assert kwargs.pop('proxy', None) == 'http://127.0.0.1:7890'
+
+		def handle(request):
+			assert request.method == 'GET' and request.url.path == '/api/status'
+			return _login_settings_response(**status_settings)
+
+		return status_client(transport=httpx.MockTransport(handle), **kwargs)
+
+	monkeypatch.setattr(httpx, 'AsyncClient', make_client)
+	account = AccountConfig.from_dict(HTTP_ONLY_ACCOUNT, 0)
+	provider = AppConfig.load_from_env().providers['91token']
+	return account, provider, page, context, solve, status_settings
+
+
+def _turnstile_login_bundle():
+	return _page_json(
+		{
+			'access_token': 'test-dashboard-access',
+			'access_expires_at': 9_999_999_999,
+			'session': {'sid': 'test-dashboard-sid'},
+			'user': {'id': 90001, 'username': 'thy1126'},
+		}
+	)
+
+
+async def test_91token_turnstile_solves_separate_login_and_checkin_tokens(monkeypatch, run_91token_turnstile, capsys):
+	account, provider, page, context, solve, _status = run_91token_turnstile
+	request = AsyncMock(
+		side_effect=[
+			_turnstile_login_bundle(),
+			_page_json({'id': 90001, 'quota': 500000}),
+			_page_json({'stats': {'checked_in_today': False}}),
+			(200, json.dumps({'success': True})),
+			_page_json({'stats': {'checked_in_today': True}}),
+			_page_json({'id': 90001, 'quota': 500000}),
+			(200, json.dumps({'success': True})),
+		]
+	)
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, before, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is True
+	assert before is not None and after is not None
+	assert after['check_in_phase'] == 'confirmed'
+	assert after['check_in_submitted'] is True
+	assert solve.await_count == 2
+	assert [call.args[1] for call in solve.await_args_list] == [TURNSTILE_SITE_KEY, TURNSTILE_SITE_KEY]
+	assert all(call.kwargs.get('action') is None for call in solve.await_args_list)
+	posts = [call for call in request.await_args_list if call.kwargs.get('method') == 'POST']
+	assert posts[0].args[1] == LOGIN_PATH
+	assert posts[0].kwargs['headers']['X-Captcha-Token'] == 'login-turnstile-token'
+	assert posts[0].kwargs['json_body'] == LOGIN_CREDENTIALS
+	assert 'X-Turnstile-Token' not in posts[0].kwargs['headers']
+	assert posts[1].args[1] == CHECKIN_PATH
+	assert posts[1].kwargs['headers']['X-Captcha-Token'] == 'checkin-turnstile-token'
+	assert posts[1].kwargs.get('json_body') is None
+	assert len(posts) == 3
+	assert posts[2].args[1] == LOGOUT_PATH
+	output = capsys.readouterr().out
+	assert 'login-turnstile-token' not in output
+	assert 'checkin-turnstile-token' not in output
+	page.goto.assert_awaited()
+	checkin.reset_turnstile_in_page.assert_awaited()
+	context.close.assert_awaited_once()
+
+
+async def test_91token_turnstile_without_provider_field_still_uses_the_site_key(monkeypatch, run_91token_turnstile):
+	account, provider, _page, _context, solve, status_settings = run_91token_turnstile
+	status_settings.pop('captcha_provider')
+	request = AsyncMock(
+		side_effect=[
+			_turnstile_login_bundle(),
+			_page_json({'id': 90001, 'quota': 500000}),
+			_page_json({'stats': {'checked_in_today': True}}),
+			(200, json.dumps({'success': True})),
+		]
+	)
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is True
+	assert after['check_in_submitted'] is False
+	assert solve.await_count == 1
+	assert solve.await_args_list[0].args[1] == TURNSTILE_SITE_KEY
+	assert all(call.args[1] != CHECKIN_PATH or call.kwargs.get('method') != 'POST' for call in request.await_args_list)
+
+
+async def test_91token_turnstile_skips_checkin_when_already_checked_in(monkeypatch, run_91token_turnstile):
+	account, provider, _page, context, solve, _status = run_91token_turnstile
+	solve.side_effect = [('login-turnstile-token', None)]
+	request = AsyncMock(
+		side_effect=[
+			_turnstile_login_bundle(),
+			_page_json({'id': 90001, 'quota': 500000}),
+			_page_json({'stats': {'checked_in_today': True}}),
+			(200, json.dumps({'success': True})),
+		]
+	)
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is True
+	assert after['check_in_submitted'] is False
+	assert solve.await_count == 1
+	assert all(call.args[1] != CHECKIN_PATH or call.kwargs.get('method') != 'POST' for call in request.await_args_list)
+	context.close.assert_awaited_once()
+
+
+async def test_91token_turnstile_failure_never_submits_login_or_checkin(monkeypatch, run_91token_turnstile):
+	account, provider, _page, context, solve, _status = run_91token_turnstile
+	solve.side_effect = [(None, 'Turnstile challenge stalled after click')] * 3
+	request = AsyncMock()
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is False
+	assert after['check_in_submitted'] is False
+	assert 'Turnstile incomplete' in after['check_in_error']
+	assert solve.await_count == 3
+	request.assert_not_awaited()
+	context.close.assert_awaited_once()
+
+
+async def test_91token_turnstile_missing_site_key_does_not_launch_or_submit(monkeypatch, run_91token_turnstile):
+	account, provider, _page, context, solve, status_settings = run_91token_turnstile
+	status_settings['turnstile_site_key'] = '  '
+	request = AsyncMock()
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is False
+	assert after['check_in_submitted'] is False
+	assert 'Turnstile settings are invalid' in after['check_in_error']
+	solve.assert_not_awaited()
+	request.assert_not_awaited()
+	checkin.launch_login_context.assert_not_awaited()
+	context.close.assert_not_awaited()
+
+
+async def test_91token_rejected_turnstile_submission_is_not_replayed(monkeypatch, run_91token_turnstile):
+	account, provider, _page, _context, solve, _status = run_91token_turnstile
+	request = AsyncMock(
+		side_effect=[
+			_turnstile_login_bundle(),
+			_page_json({'id': 90001, 'quota': 500000}),
+			_page_json({'stats': {'checked_in_today': False}}),
+			(200, json.dumps({'success': False, 'message': 'Turnstile token is empty'})),
+			(200, json.dumps({'success': True})),
+		]
+	)
+	monkeypatch.setattr(checkin, 'request_in_page', request)
+
+	success, _, after = await checkin.run_91token_check_in(account, provider)
+
+	assert success is False
+	assert after['check_in_submitted'] is True
+	assert after['check_in_phase'] == 'submission_rejected'
+	assert solve.await_count == 2
+	reward_posts = [
+		call for call in request.await_args_list if call.kwargs.get('method') == 'POST' and call.args[1] == CHECKIN_PATH
+	]
+	assert len(reward_posts) == 1
+
+
 @pytest.mark.parametrize('data', [None, {'two_factor_required': True}])
 async def test_password_login_rejection_is_not_retried_or_leaked(run_91token_http_only, capsys, data):
 	success, _, after = await run_91token_http_only(

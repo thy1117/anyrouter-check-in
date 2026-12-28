@@ -2960,6 +2960,19 @@ class _91TokenPageClient:
 		return _91TokenPageResponse(status, body)
 
 
+def _91token_captcha_provider(config: dict) -> str:
+	"""Match the site's captcha picker: explicit provider, then Aliyun, then Turnstile."""
+	provider = str(config.get('captcha_provider') or '').strip().lower()
+	if provider in ('slider', 'turnstile', 'aliyun'):
+		return provider
+	if config.get('aliyun_captcha_enabled') is True:
+		return 'aliyun'
+	site_key = config.get('turnstile_site_key')
+	if config.get('turnstile_check') is True and isinstance(site_key, str) and site_key.strip():
+		return 'turnstile'
+	return 'slider'
+
+
 def _91token_aliyun_settings(config: dict, purpose: str) -> tuple[str, str, str]:
 	prefix = str(config.get('aliyun_captcha_prefix') or '').strip()
 	region = str(config.get('aliyun_captcha_region') or 'cn').strip().lower() or 'cn'
@@ -3016,6 +3029,23 @@ async def _91token_aliyun_captcha_token(page, purpose: str, config: dict) -> str
 					encrypted_scene_id = str(data['encrypted_scene_id']).strip()
 					scene_id = str(data.get('scene_id') or scene_id).strip() or scene_id
 	raise ValueError(f'91Token Aliyun captcha incomplete ({last_error}); no check-in submitted')
+
+
+async def _91token_turnstile_token(page, config: dict) -> str:
+	site_key = str(config.get('turnstile_site_key') or '').strip()
+	if not site_key:
+		raise ValueError('91Token Turnstile settings are invalid; no verification submitted')
+	last_error = 'Turnstile token was not obtained'
+	for attempt in range(1, 4):
+		token, error = await solve_turnstile_in_page(page, site_key)
+		await reset_turnstile_in_page(page)
+		if isinstance(token, str) and re.fullmatch(r'[!-~]+', token):
+			mask_tokens(token)
+			return token
+		last_error = error or last_error
+		if attempt < 3:
+			print(f'[WARN] 91Token Turnstile retry ({attempt}/3): {last_error}')
+	raise ValueError(f'91Token Turnstile incomplete ({last_error}); no check-in submitted')
 
 
 async def _91token_captcha_token(client: httpx.AsyncClient, path: str) -> str:
@@ -3081,7 +3111,12 @@ async def _91token_dashboard_login(
 		raise ValueError('91Token login verification settings are invalid; no login submitted')
 	headers = {}
 	if config['login_captcha_required']:
-		headers['X-Captcha-Token'] = captcha_token or await _91token_captcha_token(client, '/api/captcha/login')
+		token = captcha_token
+		if not token:
+			if _91token_captcha_provider(config) != 'slider':
+				raise ValueError('91Token login verification was not completed; no login submitted')
+			token = await _91token_captcha_token(client, '/api/captcha/login')
+		headers['X-Captcha-Token'] = token
 	response = await client.post('/api/user/login', headers=headers, json={'username': username, 'password': password})
 	payload = _parse_91token_http_response(response)
 	bundle = payload.get('data') if payload is not None else None
@@ -3207,8 +3242,10 @@ async def _run_91token_check_in_impl(
 			config = payload.get('data') if payload is not None else None
 		if not isinstance(config, dict) or not config:
 			return failed('91Token 验证配置不可用，签到未提交')
-		provider = str(config.get('captcha_provider') or '').strip().lower()
-		aliyun = provider == 'aliyun' or (not provider and config.get('aliyun_captcha_enabled') is True)
+		captcha_provider = _91token_captcha_provider(config)
+		aliyun = captcha_provider == 'aliyun'
+		if captcha_provider == 'turnstile' and not str(config.get('turnstile_site_key') or '').strip():
+			return failed('91Token Turnstile settings are invalid; no verification submitted')
 		reward_requires_captcha = aliyun and config.get('checkin_captcha_required') is True
 
 		async def run_with_client(client) -> tuple[bool, dict | None, dict | None]:
@@ -3219,8 +3256,11 @@ async def _run_91token_check_in_impl(
 				if password_login:
 					try:
 						login_token = None
-						if aliyun and config.get('login_captcha_required') is True:
-							login_token = await _91token_aliyun_captcha_token(client.page, 'login', config)
+						if config.get('login_captcha_required') is True:
+							if aliyun:
+								login_token = await _91token_aliyun_captcha_token(client.page, 'login', config)
+							elif captcha_provider == 'turnstile':
+								login_token = await _91token_turnstile_token(client.page, config)
 						access_token, session_id, user = await _91token_dashboard_login(
 							client, username, password, config, captcha_token=login_token
 						)
@@ -3277,6 +3317,8 @@ async def _run_91token_check_in_impl(
 						if not reward_requires_captcha:
 							raise ValueError('暂不支持当前签到配置，签到未提交')
 						token = await _91token_aliyun_captcha_token(client.page, 'checkin', config)
+					elif captcha_provider == 'turnstile':
+						token = await _91token_turnstile_token(client.page, config)
 					else:
 						token = await _91token_captcha_token(client, f'{checkin_path}/captcha')
 				except ValueError as exc:
@@ -3329,14 +3371,15 @@ async def _run_91token_check_in_impl(
 				if session_id:
 					await _91token_dashboard_logout(client)
 
-		if aliyun:
+		if captcha_provider in ('aliyun', 'turnstile'):
 			settings = load_browser_login_settings(account.name or '91Token', '91token', persist_profile=False)
 			context = await launch_login_context(settings, use_proxy=use_proxy)
 			page = await context.new_page()
 			await prepare_browser_page(page)
 			await page.goto('https://91token.com/', wait_until='domcontentloaded', timeout=settings.wait_timeout_ms)
 			await wait_for_waf_ready(page, settings.wait_timeout_ms)
-			print(f'[INFO] {account.name or "91Token"}: Browser Aliyun captcha session enabled')
+			kind = 'Aliyun captcha' if captcha_provider == 'aliyun' else 'Turnstile'
+			print(f'[INFO] {account.name or "91Token"}: Browser {kind} session enabled')
 			return await run_with_client(_91TokenPageClient(page))
 
 		async with httpx.AsyncClient(**client_kwargs) as client:
