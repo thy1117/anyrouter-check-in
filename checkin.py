@@ -2878,8 +2878,8 @@ def resolve_account_proxy_node(account: AccountConfig, provider_config, provider
 		return None
 	nodes = get_mihomo_nodes()
 	if account.provider == '91token' and _91token_proxy_allowlist():
-		allowed = set(_91token_proxy_allowlist())
-		nodes = [node for node in nodes if node in allowed]
+		available = set(nodes)
+		nodes = [node for node in _91token_proxy_allowlist() if node in available]
 		if len(nodes) == 1:
 			return nodes[0]
 	if not nodes:
@@ -3051,11 +3051,11 @@ def _91token_proxy_allowlist() -> list[str]:
 
 
 def _91token_turnstile_rejected(error: str) -> bool:
-	"""Cloudflare 600* means this exit was rejected and should not be reused.
+	"""Reserve an exit after Cloudflare 600* or a stalled widget.
 
-	A stalled checkbox is a widget timeout, not a rejected exit, so the node stays available.
+	One public IP can check in only one account per day, so a later account must not reuse it.
 	"""
-	return 'Turnstile failed - 600' in error
+	return 'Turnstile failed - 600' in error or 'stalled' in error
 
 
 def _rotate_91token_rejected_exit(account: AccountConfig) -> None:

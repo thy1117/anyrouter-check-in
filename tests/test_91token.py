@@ -932,7 +932,7 @@ def test_91token_quarantines_a_rejected_turnstile_exit(monkeypatch, tmp_path, er
 	assert state['__cooldown__:node-a']['node'] == 'node-a'
 
 
-def test_91token_releases_a_stalled_turnstile_exit(monkeypatch, tmp_path):
+def test_91token_reserves_a_stalled_turnstile_exit(monkeypatch, tmp_path):
 	from utils.proxy import ProxyNodeAllocator
 
 	allocator = ProxyNodeAllocator(['node-a', 'node-b'], state_file=tmp_path / 'state.json')
@@ -953,7 +953,9 @@ def test_91token_releases_a_stalled_turnstile_exit(monkeypatch, tmp_path):
 		),
 	)
 
-	assert json.loads((tmp_path / 'state.json').read_text(encoding='utf-8'))['91token'] == {}
+	state = json.loads((tmp_path / 'state.json').read_text(encoding='utf-8'))['91token']
+	assert '91Token-1117' not in state
+	assert state['__cooldown__:node-a']['node'] == 'node-a'
 
 
 async def test_91token_turnstile_missing_site_key_does_not_launch_or_submit(monkeypatch, run_91token_turnstile):
@@ -1231,6 +1233,25 @@ async def test_91token_distinguishes_account_and_ip_checkins(run_91token_http_on
 	else:
 		assert reason in after['check_in_error']
 
+
+
+def test_91token_allowlist_tries_named_nodes_in_given_order(monkeypatch, tmp_path):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
+	monkeypatch.setenv('CHECKIN_PROXY_URL', 'http://127.0.0.1:7890')
+	monkeypatch.setenv('PROXY_ASSIGNMENTS_FILE', str(tmp_path / 'state.json'))
+	monkeypatch.setenv('CHECKIN_91TOKEN_PROXY_NODES', '家宽,google-us')
+	monkeypatch.setattr(checkin, '_PROXY_ALLOCATOR', None)
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda: ['google-us', '家宽', 'Fast-B1-1'])
+	monkeypatch.setattr(
+		checkin,
+		'probe_proxy_ip',
+		lambda node, domain: {'家宽': '203.0.113.10', 'google-us': '203.0.113.11'}[node],
+	)
+	provider = AppConfig.load_from_env().providers['91token']
+	first = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1117'}, 0)
+
+	assert checkin.resolve_account_proxy_node(first, provider, 0) == '家宽'
 
 def test_91token_shares_one_named_residential_exit(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)
