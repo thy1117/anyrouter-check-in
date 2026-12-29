@@ -19,6 +19,8 @@ def test_caches_use_valid_expressions_and_save_after_partial_failure():
 	assert text.count('uses: actions/cache/save@v5') == 3
 	assert 'balance-hash-v2-' in text and 'browser-profiles-v2-' in text
 	assert 'github.run_attempt' in text
+	assert 'known_used_free_proxy_nodes' in text
+	assert 'KNOWN_USED_FREE_PROXY_NODES' in text
 
 
 def test_added_accounts_and_credentials_survive_the_repair():

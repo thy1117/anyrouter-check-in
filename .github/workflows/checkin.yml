@@ -44,6 +44,10 @@ on:
         description: 'Optional 91Token node allowlist (comma-separated Mihomo names); empty uses the full pool'
         type: string
         default: ''
+      known_used_free_proxy_nodes:
+        description: 'Comma-separated Free Proxy node ids already tested; skipped for 24h'
+        type: string
+        default: ''
   
 
 # Serialize scheduled/manual runs sharing rotating Bearer credentials.
@@ -149,6 +153,32 @@ jobs:
         key: glados-proxy-assignments-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
           glados-proxy-assignments-
+
+    - name: 标记已测 Free Proxy 节点
+      if: ${{ inputs.known_used_free_proxy_nodes != '' }}
+      env:
+        KNOWN_USED_FREE_PROXY_NODES: ${{ inputs.known_used_free_proxy_nodes }}
+      run: |
+        uv run python - <<'PY'
+        import json, os
+        from datetime import datetime, timezone
+        from pathlib import Path
+        path = Path('.proxy_assignments.json')
+        try:
+            state = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError):
+            state = {}
+        assignments = state.setdefault('91token', {})
+        now = datetime.now(timezone.utc).isoformat()
+        for node_id in [item.strip() for item in os.environ['KNOWN_USED_FREE_PROXY_NODES'].split(',') if item.strip()]:
+            assignments[f'__cooldown__:fp:{node_id}'] = {
+                'node': f'fp:{node_id}',
+                'ip': '',
+                'assigned_at': now,
+            }
+        path.write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        print(f'[INFO] Marked {len([item for item in os.environ["KNOWN_USED_FREE_PROXY_NODES"].split(",") if item.strip()])} Free Proxy nodes as already tested')
+        PY
 
     - name: 执行签到
       env:
