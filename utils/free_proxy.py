@@ -78,7 +78,7 @@ class FreeProxyRotator:
 		if origin:
 			default_headers['Origin'] = origin
 			default_headers['Referer'] = f'{origin}/'
-		self._client = client or httpx.Client(trust_env=False, timeout=15.0, headers=default_headers)
+		self._client = client or httpx.Client(trust_env=False, timeout=20.0, headers=default_headers)
 		self._now = now or (lambda: datetime.now(timezone.utc))
 		self._sleep = sleep or time.sleep
 		self._logged_in = False
@@ -128,10 +128,13 @@ class FreeProxyRotator:
 	def _ensure_login(self) -> None:
 		if self._logged_in:
 			return
-		resp = self._client.post(
-			f'{self.config.base_url}/auth/login',
-			json={'username': self.config.username, 'password': self.config.password},
-		)
+		try:
+			resp = self._client.post(
+				f'{self.config.base_url}/auth/login',
+				json={'username': self.config.username, 'password': self.config.password},
+			)
+		except httpx.HTTPError as exc:
+			raise ProxyNodeSwitchError(f'Free Proxy login error ({type(exc).__name__})') from None
 		if resp.status_code != 200:
 			raise ProxyNodeSwitchError(f'Free Proxy login failed (HTTP {resp.status_code})')
 		self._logged_in = True
@@ -148,7 +151,10 @@ class FreeProxyRotator:
 			{'status': 'ready', 'ip_type': 'mobile', 'limit': 50},
 			{'status': 'ready', 'limit': 200},
 		):
-			resp = self._client.get(f'{self.config.base_url}/proxies', params=params)
+			try:
+				resp = self._client.get(f'{self.config.base_url}/proxies', params=params)
+			except httpx.HTTPError:
+				continue
 			if resp.status_code != 200:
 				continue
 			payload = resp.json()
@@ -169,13 +175,19 @@ class FreeProxyRotator:
 
 	def activate_node(self, node_id: str) -> None:
 		self._ensure_login()
-		resp = self._client.post(f'{self.config.base_url}/proxies/{node_id}/activate', json={})
+		try:
+			resp = self._client.post(f'{self.config.base_url}/proxies/{node_id}/activate', json={})
+		except httpx.HTTPError as exc:
+			raise ProxyNodeSwitchError(f'Free Proxy activate "{node_id}" error ({type(exc).__name__})') from None
 		if resp.status_code not in (200, 202):
 			raise ProxyNodeSwitchError(f'Free Proxy activate "{node_id}" failed (HTTP {resp.status_code})')
 		deadline = time.monotonic() + self.config.switch_timeout_seconds
 		while time.monotonic() < deadline:
 			self._sleep(1.5)
-			st_resp = self._client.get(f'{self.config.base_url}/system/status')
+			try:
+				st_resp = self._client.get(f'{self.config.base_url}/system/status')
+			except httpx.HTTPError:
+				continue
 			if st_resp.status_code != 200:
 				continue
 			st = st_resp.json()

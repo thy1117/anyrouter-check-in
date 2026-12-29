@@ -2889,7 +2889,7 @@ async def _process_91token_with_free_proxy(
 		error = '91token requires a proxy with a verified distinct exit IP'
 		print(f'[FAILED] {account_name}: {error}')
 		return False, None, attach_check_in_error(None, error)
-	available_nodes = get_mihomo_nodes()
+	available_nodes = get_mihomo_nodes(include_unhealthy=True)
 	if rotator.config.proxy_node not in available_nodes:
 		error = f'91token Free Proxy gateway node "{rotator.config.proxy_node}" is not in the Mihomo pool'
 		print(f'[FAILED] {account_name}: {error}')
@@ -2912,7 +2912,7 @@ async def _process_91token_with_free_proxy(
 
 		try:
 			with active_proxy_node(rotator.config.proxy_node, account_name=account_name):
-				result = await run_91token_check_in(account, provider_config)
+				result = await run_91token_check_in(account, provider_config, turnstile_attempts=1)
 		except ProxyNodeSwitchError as exc:
 			rotator.mark_used(account.provider, account_name, node_id, verified_ip, cooldown=True)
 			error = str(exc)
@@ -3149,12 +3149,20 @@ def _rotate_91token_rejected_exit(account: AccountConfig) -> None:
 	print(f'[WARN] {account.name}: Failed to switch 91Token exit to "{replacement}"')
 
 
-async def _91token_turnstile_token(page, config: dict, account: AccountConfig, *, timeout_ms: int) -> str:
+async def _91token_turnstile_token(
+	page,
+	config: dict,
+	account: AccountConfig,
+	*,
+	timeout_ms: int,
+	max_attempts: int = GOROUTER_TURNSTILE_ATTEMPTS,
+) -> str:
 	site_key = str(config.get('turnstile_site_key') or '').strip()
 	if not site_key:
 		raise ValueError('91Token Turnstile settings are invalid; no verification submitted')
+	attempts = max(1, max_attempts)
 	last_error = 'Turnstile token was not obtained'
-	for attempt in range(1, GOROUTER_TURNSTILE_ATTEMPTS + 1):
+	for attempt in range(1, attempts + 1):
 		# Match the sites that already pass Turnstile: solve on the freshly loaded
 		# official page with the full timeout, and only reload after a stall. A
 		# short timeout plus continue_after_error keeps a dead widget alive and
@@ -3166,9 +3174,9 @@ async def _91token_turnstile_token(page, config: dict, account: AccountConfig, *
 			return token
 		last_error = error or last_error
 		stalled = 'stalled' in str(last_error) or 'did not become interactive' in str(last_error)
-		if not stalled or attempt >= GOROUTER_TURNSTILE_ATTEMPTS:
+		if not stalled or attempt >= attempts:
 			break
-		print(f'[WARN] 91Token Turnstile retry ({attempt}/{GOROUTER_TURNSTILE_ATTEMPTS}): {last_error}')
+		print(f'[WARN] 91Token Turnstile retry ({attempt}/{attempts}): {last_error}')
 		await page.goto(_91TOKEN_SIGN_IN_URL, wait_until='domcontentloaded', timeout=timeout_ms)
 		await wait_for_waf_ready(page, timeout_ms)
 		await asyncio.sleep(GOROUTER_TURNSTILE_RETRY_DELAY_SECONDS)
@@ -3297,8 +3305,10 @@ def _finalize_91token_proxy_allocation(
 async def run_91token_check_in(
 	account: AccountConfig,
 	provider_config=None,
+	*,
+	turnstile_attempts: int | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
-	result = await _run_91token_check_in_impl(account, provider_config)
+	result = await _run_91token_check_in_impl(account, provider_config, turnstile_attempts=turnstile_attempts)
 	_finalize_91token_proxy_allocation(account, result)
 	return result
 
@@ -3306,6 +3316,8 @@ async def run_91token_check_in(
 async def _run_91token_check_in_impl(
 	account: AccountConfig,
 	provider_config=None,
+	*,
+	turnstile_attempts: int | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
 	before: dict | None = None
 	submitted = False
@@ -3392,7 +3404,11 @@ async def _run_91token_check_in_impl(
 								login_token = await _91token_aliyun_captcha_token(client.page, 'login', config)
 							elif captcha_provider == 'turnstile':
 								login_token = await _91token_turnstile_token(
-									client.page, config, account, timeout_ms=settings.wait_timeout_ms
+									client.page,
+									config,
+									account,
+									timeout_ms=settings.wait_timeout_ms,
+									max_attempts=turnstile_attempts or GOROUTER_TURNSTILE_ATTEMPTS,
 								)
 						access_token, session_id, user = await _91token_dashboard_login(
 							client, username, password, config, captcha_token=login_token

@@ -146,7 +146,12 @@ class ProxyNodeAllocator:
 			self._write(state)
 
 
-def get_mihomo_nodes(group_name: str = 'CHECKIN', controller_port: int | None = None) -> list[str]:
+def get_mihomo_nodes(
+	group_name: str = 'CHECKIN',
+	controller_port: int | None = None,
+	*,
+	include_unhealthy: bool = False,
+) -> list[str]:
 	"""从 Mihomo 运行时订阅组读取节点池，过滤健康检查已标记不可用的节点。"""
 	port = controller_port or int(os.getenv('PROXY_CONTROLLER_PORT', '9090'))
 	url = f'http://127.0.0.1:{port}/proxies'
@@ -156,6 +161,8 @@ def get_mihomo_nodes(group_name: str = 'CHECKIN', controller_port: int | None = 
 		proxies = data.get('proxies', {}) if isinstance(data, dict) else {}
 		group = proxies.get(group_name, {}) if isinstance(proxies, dict) else {}
 		all_nodes = [item for item in group.get('all', []) if item not in {'DIRECT', 'REJECT'}]
+		if include_unhealthy:
+			return all_nodes
 		alive_nodes = [
 			item
 			for item in all_nodes

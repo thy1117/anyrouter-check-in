@@ -105,14 +105,15 @@ def test_91token_rotates_free_proxy_node_on_failure_and_succeeds(monkeypatch, tm
 
 	attempts = []
 
-	async def fake_run_91token(account, provider_config):
+	async def fake_run_91token(account, provider_config, *, turnstile_attempts=None):
+		assert turnstile_attempts == 1
 		attempts.append(len(attempts) + 1)
 		if len(attempts) == 1:
 			return False, None, {'success': False, 'check_in_error': 'Turnstile challenge stalled after click'}
 		return True, {'quota': 1.0}, {'quota': 1.5}
 
 	monkeypatch.setattr(checkin, 'get_proxy_server', lambda use_proxy=True: 'http://127.0.0.1:7890')
-	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda: ['家宽', 'Fast-B1-1'])
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda include_unhealthy=False: ['家宽', 'Fast-B1-1'])
 	monkeypatch.setattr(checkin, 'probe_proxy_ip', lambda node, domain: next(ip_map))
 	monkeypatch.setattr(checkin, 'active_proxy_node', fake_active_proxy_node)
 	monkeypatch.setattr(checkin, 'run_91token_check_in', fake_run_91token)
