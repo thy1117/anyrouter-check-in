@@ -212,12 +212,20 @@ async def main() -> None:
 
 			attempted_count += 1
 			try:
-				success, user_info_before, user_info_after = await october.check_in_account(
+				runner = (
+					current.check_in_account
+					if account.provider == '91token' and current._get_free_proxy_rotator() is not None
+					else october.check_in_account
+				)
+				success, user_info_before, user_info_after = await runner(
 					account,
 					i,
 					app_config,
 					provider_account_index=provider_account_index,
 				)
+				if runner is current.check_in_account:
+					user_info_before = usable_balance(user_info_before) or _without_balance(user_info_before)
+					user_info_after = usable_balance(user_info_after) or _without_balance(user_info_after)
 				if success:
 					round_success_count += 1
 					if daily_state:
