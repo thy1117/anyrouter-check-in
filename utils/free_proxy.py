@@ -9,10 +9,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
 import httpx
 
 from utils.proxy import ProxyNodeSwitchError
+
+_DEFAULT_USER_AGENT = (
+	'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+)
 
 
 @dataclass(frozen=True)
@@ -67,7 +72,13 @@ class FreeProxyRotator:
 	):
 		self.config = config
 		self.state_file = Path(state_file or os.getenv('PROXY_ASSIGNMENTS_FILE', '.proxy_assignments.json'))
-		self._client = client or httpx.Client(trust_env=False, timeout=15.0)
+		parsed = urlparse(config.base_url)
+		origin = f'{parsed.scheme}://{parsed.netloc}' if parsed.scheme and parsed.netloc else ''
+		default_headers = {'User-Agent': _DEFAULT_USER_AGENT}
+		if origin:
+			default_headers['Origin'] = origin
+			default_headers['Referer'] = f'{origin}/'
+		self._client = client or httpx.Client(trust_env=False, timeout=15.0, headers=default_headers)
 		self._now = now or (lambda: datetime.now(timezone.utc))
 		self._sleep = sleep or time.sleep
 		self._logged_in = False
