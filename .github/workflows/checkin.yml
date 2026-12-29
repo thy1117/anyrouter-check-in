@@ -156,6 +156,7 @@ jobs:
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
         CHECKIN_WAIT_TIMEOUT_MS: 120000
+        FREE_PROXY_API_CONFIG: ${{ secrets.FREE_PROXY_API_CONFIG }}
         XIAOBAI_TOKEN_STATE_KEY: ${{ secrets.XIAOBAI_TOKEN_STATE_KEY }}
         XIAOBAI_STATE_GITHUB_TOKEN: ${{ github.token }}
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}

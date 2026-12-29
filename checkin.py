@@ -50,6 +50,7 @@ from utils.browser import (
 from utils.config import AccountConfig, AppConfig, load_accounts_config
 from utils.daily_success import DailyStateError, create_daily_success_state
 from utils.debug import debug_print, is_debug_enabled
+from utils.free_proxy import FreeProxyRotator, load_free_proxy_config
 from utils.notification_layout import group_account_report
 from utils.notify import notify
 from utils.proxy import (
@@ -2863,6 +2864,74 @@ async def run_check_in_in_page(
 
 
 _PROXY_ALLOCATOR = None
+_FREE_PROXY_ROTATOR: FreeProxyRotator | None = None
+
+
+def _get_free_proxy_rotator() -> FreeProxyRotator | None:
+	global _FREE_PROXY_ROTATOR
+	config = load_free_proxy_config()
+	if config is None:
+		return None
+	mask_tokens(config.password, config.base_url)
+	if _FREE_PROXY_ROTATOR is None or _FREE_PROXY_ROTATOR.config != config:
+		_FREE_PROXY_ROTATOR = FreeProxyRotator(config)
+	return _FREE_PROXY_ROTATOR
+
+
+async def _process_91token_with_free_proxy(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+	rotator: FreeProxyRotator,
+) -> tuple[bool, dict | None, dict | None]:
+	"""为 91Token 账号从 Free Proxy 池分配独立出口；失败即冷却该节点并自动切换下一个节点重试。"""
+	if not provider_config.use_proxy or not get_proxy_server(use_proxy=provider_config.use_proxy):
+		error = '91token requires a proxy with a verified distinct exit IP'
+		print(f'[FAILED] {account_name}: {error}')
+		return False, None, attach_check_in_error(None, error)
+	available_nodes = get_mihomo_nodes()
+	if rotator.config.proxy_node not in available_nodes:
+		error = f'91token Free Proxy gateway node "{rotator.config.proxy_node}" is not in the Mihomo pool'
+		print(f'[FAILED] {account_name}: {error}')
+		return False, None, attach_check_in_error(None, error)
+
+	tried_node_ids: set[str] = set()
+	last_result: tuple[bool, dict | None, dict | None] | None = None
+	for attempt in range(1, rotator.config.max_attempts + 1):
+		try:
+			node_id, verified_ip = rotator.switch_next_distinct_node(
+				account.provider,
+				account_name,
+				ip_probe=lambda node: probe_proxy_ip(node, provider_config.domain),
+				tried_node_ids=tried_node_ids,
+			)
+		except ProxyNodeSwitchError as exc:
+			error = str(exc)
+			print(f'[FAILED] {account_name}: {error}')
+			return last_result or (False, None, attach_check_in_error(None, error))
+
+		try:
+			with active_proxy_node(rotator.config.proxy_node, account_name=account_name):
+				result = await run_91token_check_in(account, provider_config)
+		except ProxyNodeSwitchError as exc:
+			rotator.mark_used(account.provider, account_name, node_id, verified_ip, cooldown=True)
+			error = str(exc)
+			print(f'[WARN] {account_name}: Free Proxy "{node_id}" switch failed ({attempt}/{rotator.config.max_attempts}): {error}')
+			last_result = (False, None, attach_check_in_error(None, error))
+			continue
+
+		if result[0]:
+			rotator.mark_used(account.provider, account_name, node_id, verified_ip, cooldown=False)
+			return result
+
+		rotator.mark_used(account.provider, account_name, node_id, verified_ip, cooldown=True)
+		last_result = result
+		if attempt < rotator.config.max_attempts:
+			print(
+				f'[WARN] {account_name}: 91Token check-in failed on Free Proxy "{node_id}" '
+				f'({attempt}/{rotator.config.max_attempts}), rotating to next node...'
+			)
+	return last_result or (False, None, attach_check_in_error(None, '91Token check-in failed across Free Proxy nodes'))
 
 
 def resolve_account_proxy_node(account: AccountConfig, provider_config, provider_account_index: int) -> str | None:
@@ -3780,6 +3849,17 @@ async def check_in_account(
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 	if account.provider == 'mtnapi' and account.http_only:
 		return run_bearer_check_in(account, account_name, provider_config)
+
+	if account.provider == '91token':
+		try:
+			rotator = _get_free_proxy_rotator()
+		except ProxyNodeSwitchError as exc:
+			error = str(exc)
+			print(f'[FAILED] {account_name}: {error}')
+			return False, None, attach_check_in_error(None, error)
+		allowlist = _91token_proxy_allowlist()
+		if rotator is not None and (not allowlist or allowlist == [rotator.config.proxy_node]):
+			return await _process_91token_with_free_proxy(account, account_name, provider_config, rotator)
 
 	try:
 		target_proxy_node = resolve_account_proxy_node(account, provider_config, provider_account_index)
