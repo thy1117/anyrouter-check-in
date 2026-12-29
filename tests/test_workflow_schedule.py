@@ -113,8 +113,8 @@ def test_production_routing_is_unchanged():
 	text = WORKFLOW.read_text(encoding='utf-8').split('\n  gorouter-status:')[0]
 
 	assert 'PROXY_SUBSCRIPTION_URL:' in text
-	assert 'PROXY_SUBSCRIPTION_URL_2: ${{ inputs.extra_subscription_only == false && secrets.PROXY_SUBSCRIPTION_URL_2 || \'\' }}' in text
-	assert 'secrets.PROXY_SUBSCRIPTION_URL_3' in text
+	assert 'PROXY_SUBSCRIPTION_URL_2: ${{ secrets.PROXY_SUBSCRIPTION_URL_2 }}' in text
+	assert 'PROXY_SUBSCRIPTION_URL_3' not in text
 	assert '${{ secrets.PROXY_NODES_BACKUP_ORACLE_SG }}' not in text
 	assert '${{ secrets.PROXY_NODE_RAILWAY }}' not in text
 	assert 'glados-proxy-assignments-' in text
