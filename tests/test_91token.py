@@ -17,12 +17,13 @@ from captcha_ocr.slider import solve_challenge
 from utils.config import AccountConfig, AppConfig, load_accounts_config
 
 
-def test_91token_accounts_keep_their_ids_and_are_wired_into_workflow(monkeypatch):
+def test_91token_accounts_keep_their_ids_and_are_removed_from_workflow(monkeypatch):
 	for name in list(checkin.os.environ):
 		if name in ('ANYROUTER_ACCOUNTS', 'EXTRA_ACCOUNTS', 'CHECKIN_DISABLED_PROVIDERS') or name.startswith(
 			'EXTRA_ACCOUNTS_'
 		):
 			monkeypatch.delenv(name)
+	workflow = Path('.github/workflows/checkin.yml').read_text(encoding='utf-8')
 	for slot, name, uid in (
 		(139, '1117', '1791'),
 		(140, '1118', '2098'),
@@ -39,8 +40,8 @@ def test_91token_accounts_keep_their_ids_and_are_wired_into_workflow(monkeypatch
 				[{'name': f'91Token-{name}', 'provider': '91token', 'api_user': uid, 'access_token': 'test-pat'}]
 			),
 		)
-		workflow = Path('.github/workflows/checkin.yml').read_text(encoding='utf-8')
-		assert f'EXTRA_ACCOUNTS_{slot}: ${{{{ secrets.EXTRA_ACCOUNTS_{slot} }}}}' in workflow
+		assert f'EXTRA_ACCOUNTS_{slot}:' not in workflow
+		assert f'secrets.EXTRA_ACCOUNTS_{slot}' not in workflow
 	accounts = load_accounts_config()
 	assert [(account.name, account.api_user) for account in accounts] == [
 		('91Token-1117', '1791'),
@@ -75,7 +76,7 @@ LOGIN_SECRET = {'91Token-1126': LOGIN_CREDENTIALS}
 
 
 @pytest.mark.parametrize(('slot', 'suffix'), [(147, '1126'), (148, '1127')])
-def test_91token_http_only_account_is_wired_into_workflow(monkeypatch, slot, suffix):
+def test_91token_http_only_account_is_removed_from_workflow(monkeypatch, slot, suffix):
 	for name in tuple(checkin.os.environ):
 		if name in ('ANYROUTER_ACCOUNTS', 'EXTRA_ACCOUNTS', 'CHECKIN_DISABLED_PROVIDERS') or name.startswith(
 			'EXTRA_ACCOUNTS_'
@@ -85,7 +86,8 @@ def test_91token_http_only_account_is_wired_into_workflow(monkeypatch, slot, suf
 	monkeypatch.setenv(f'EXTRA_ACCOUNTS_{slot}', json.dumps([account]))
 
 	workflow = Path('.github/workflows/checkin.yml').read_text(encoding='utf-8')
-	assert f'EXTRA_ACCOUNTS_{slot}: ${{{{ secrets.CHECKIN_ACCOUNT_{suffix} }}}}' in workflow
+	assert f'EXTRA_ACCOUNTS_{slot}:' not in workflow
+	assert f'secrets.CHECKIN_ACCOUNT_{suffix}' not in workflow
 	accounts = load_accounts_config()
 	assert accounts is not None
 	assert len(accounts) == 1
@@ -96,7 +98,7 @@ def test_91token_http_only_account_is_wired_into_workflow(monkeypatch, slot, suf
 
 
 @pytest.mark.parametrize(('slot', 'suffix', 'uid'), [(159, '1128', '5289'), (160, '1129', '5291')])
-def test_91token_inline_login_account_is_wired_into_workflow(monkeypatch, slot, suffix, uid):
+def test_91token_inline_login_account_is_removed_from_workflow(monkeypatch, slot, suffix, uid):
 	for name in tuple(checkin.os.environ):
 		if name in ('ANYROUTER_ACCOUNTS', 'EXTRA_ACCOUNTS', 'CHECKIN_DISABLED_PROVIDERS') or name.startswith(
 			'EXTRA_ACCOUNTS_'
@@ -118,7 +120,8 @@ def test_91token_inline_login_account_is_wired_into_workflow(monkeypatch, slot, 
 	)
 
 	workflow = Path('.github/workflows/checkin.yml').read_text(encoding='utf-8')
-	assert f'EXTRA_ACCOUNTS_{slot}: ${{{{ secrets.EXTRA_ACCOUNTS_{slot} }}}}' in workflow
+	assert f'EXTRA_ACCOUNTS_{slot}:' not in workflow
+	assert f'secrets.EXTRA_ACCOUNTS_{slot}' not in workflow
 	accounts = load_accounts_config()
 	assert accounts is not None
 	assert len(accounts) == 1
@@ -1092,9 +1095,10 @@ async def test_invalid_login_secret_stops_without_requests(monkeypatch, run_91to
 	assert raw not in after['check_in_error']
 
 
-def test_password_login_secret_is_wired_into_workflow():
+def test_password_login_secret_is_removed_from_workflow():
 	workflow = Path('.github/workflows/checkin.yml').read_text(encoding='utf-8')
-	assert 'CHECKIN_91TOKEN_LOGINS: ${{ secrets.CHECKIN_91TOKEN_LOGINS }}' in workflow
+	assert 'CHECKIN_91TOKEN_LOGINS:' not in workflow
+	assert 'secrets.CHECKIN_91TOKEN_LOGINS' not in workflow
 
 
 @pytest.mark.parametrize('user_id', [None, 90002], ids=['missing', 'different'])
@@ -1236,7 +1240,6 @@ async def test_91token_distinguishes_account_and_ip_checkins(run_91token_http_on
 		assert reason in after['check_in_error']
 
 
-
 def test_91token_allowlist_tries_named_nodes_in_given_order(monkeypatch, tmp_path):
 	monkeypatch.delenv('PROVIDERS', raising=False)
 	monkeypatch.delenv('EXTRA_PROVIDERS', raising=False)
@@ -1254,6 +1257,7 @@ def test_91token_allowlist_tries_named_nodes_in_given_order(monkeypatch, tmp_pat
 	first = AccountConfig.from_dict({**HTTP_ONLY_ACCOUNT, 'name': '91Token-1117'}, 0)
 
 	assert checkin.resolve_account_proxy_node(first, provider, 0) == '家宽'
+
 
 def test_91token_shares_one_named_residential_exit(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)

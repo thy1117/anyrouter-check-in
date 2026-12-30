@@ -355,36 +355,7 @@ Zero.cat（`https://zero.cat/profile`）使用 NewAPI 的个人访问令牌（`a
 
 ### 91Token
 
-91Token（`https://91token.com/profile`）配置 `provider: "91token"`。账号 ID（`api_user`）及原有个人访问令牌（`access_token`）分别保存在以下仓库级 Secret 中：
-
-| 账号 | 签到用户 ID | Secret |
-| --- | --- | --- |
-| 91Token-1117 | 1791 | `EXTRA_ACCOUNTS_139` |
-| 91Token-1118 | 2098 | `EXTRA_ACCOUNTS_140` |
-| 91Token-1119 | 2108 | `EXTRA_ACCOUNTS_141` |
-| 91Token-1120 | 2110 | `EXTRA_ACCOUNTS_142` |
-| 91Token-1121 | 2113 | `EXTRA_ACCOUNTS_143` |
-| 91Token-1122 | 2115 | `EXTRA_ACCOUNTS_144` |
-| 91Token-1123 | 2117 | `EXTRA_ACCOUNTS_145` |
-| 91Token-1125 | 2120 | `EXTRA_ACCOUNTS_146` |
-| 91Token-1126 | 见 Secret | `CHECKIN_ACCOUNT_1126`（载入分片 147） |
-| 91Token-1127 | 见 Secret | `CHECKIN_ACCOUNT_1127`（载入分片 148） |
-| 91Token-1128 | 5289 | `EXTRA_ACCOUNTS_159`（`production` Environment Secret） |
-| 91Token-1129 | 5291 | `EXTRA_ACCOUNTS_160`（`production` Environment Secret） |
-
-脚本先读取 `/api/status`，按官网同一规则选择验证码：`captcha_provider` 为 `turnstile`、`aliyun` 或 `slider` 时直接采用。未声明或无法识别时，`aliyun_captcha_enabled` 优先，其次是开启的 `turnstile_check` 加 `turnstile_site_key`，否则使用拼图滑块。
-
-当前站点是 Turnstile。浏览器打开官网登录页 `/sign-in`（与页面上的官方组件同一地址），在 CloakBrowser 会话中用状态接口返回的 site key 自渲染 300×65 的验证码。登录和签到分别拿到新令牌，通过 `X-Captcha-Token` 提交到 `/api/user/login` 和 `POST /api/user/daily-reward`。登录令牌和签到令牌不复用。site key 缺失或验证未完成时停止，不提交登录或签到。验证失败会重置 widget。只有挑战卡住时才重新打开登录页并重试，最多 3 次；Cloudflare 直接拒绝（`600*`）时停止，不在同一出口上反复提交。`CHECKIN_91TOKEN_PROXY_NODES` 只包含一个节点时，固定使用该出口。
-
-`captcha_provider` 为 `aliyun` 时，登录和签到走阿里云验证码 2.0 滑块：浏览器用与 GoRouter / Kapibala 相同的 CloakBrowser 会话，按官网参数自渲染嵌入式滑块并拖到末端，拿到 `captchaVerifyParam` 后在同一页面里提交。登录场景和签到场景使用不同的 Scene ID，验证码令牌不复用。验证参数必须由该浏览器会话提交，不能改用独立 HTTP 客户端。
-
-签到接口还要求有效的网页登录会话，个人访问令牌不能替代它。`CHECKIN_91TOKEN_LOGINS` Secret 按完整账号名映射 `username` 和 `password`，配置十个密码账号（1117～1127，跳过 1124）；1117 原使用 LinuxDO OAuth，设置本站密码后也使用相同登录流程。新增账号 `91Token-1128`、`91Token-1129` 直接在各自的 `EXTRA_ACCOUNTS_*` Secret 中提供 `username` 和 `password`。脚本读取公开登录设置，完成当前验证码后向 `/api/user/login` 登录；核对返回的用户 ID 和用户名后，使用新签发的 Bearer token 和 `X-Auth-Session` 访问签到接口。临时会话在流程结束后注销，密码和会话令牌不写入文件。
-
-登录后读取 `/api/user/daily-reward?month=YYYY-MM`，已签到则跳过；未签到时再完成一次当前验证码，把新的验证参数通过 `X-Captcha-Token` 提交领奖。验证码失败会重试，最多 3 次；仍未完成则停止，不提交登录或签到。领奖最多提交一次，随后读取服务端的 `checked_in_today` 确认结果，再读取当前余额。
-
-若站点使用旧版拼图，脚本仍走原来的 HTTP 流程：完成 `/api/captcha/login` 拼图验证后登录，未签到时再解 `/api/user/daily-reward/captcha` 领奖拼图。高光、低纹理拼块在颜色匹配不明确时使用缺口轮廓匹配，仍拒绝重复缺口；每次获取验证码前等待 5 秒。拼图不明确、响应无效、验证失败（含 HTTP 429）或令牌过期时停止，不猜测重试。
-
-91Token 使用 Mihomo 的 `CHECKIN` 节点池。池子同时挂载 `PROXY_SUBSCRIPTION_URL` 和 `PROXY_SUBSCRIPTION_URL_2`，服务器家宽只是其中的一个节点。每个账号领取一个实测互异的公网出口 IP，同一个 IP 在 24 小时内不会分给第二个 91Token 账号。未提交签到时释放出口占用。Turnstile 报 `600*`，或同 IP 当日已签到时，将该出口标入 24 小时冷却。挑战卡住不冷却出口，后续账号继续换未使用的节点。个人访问令牌仍仅保存在原有 GitHub Secret 中。
+`91Token-1117`–`91Token-1123`、`91Token-1125`–`91Token-1129` 已从自动签到中移除；对应的仓库级 Secret（`EXTRA_ACCOUNTS_139`–`EXTRA_ACCOUNTS_146`、`CHECKIN_ACCOUNT_1126`、`CHECKIN_ACCOUNT_1127`、`CHECKIN_91TOKEN_LOGINS`）、`production` Environment Secret（`EXTRA_ACCOUNTS_159`、`EXTRA_ACCOUNTS_160`）和工作流加载引用一并删除。内置 `91token` Provider 保留供以后复用，不影响其他站点。
 
 ### Kapibala
 
