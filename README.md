@@ -333,11 +333,13 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 ```json
 [
   {
-    "name": "NianhuaCloud-thy1117",
+    "name": "NianhuaCloud-thy1119",
     "provider": "nianhuacloud",
-    "api_user": "11073",
+    "api_user": "13586",
+    "username": "thy1119",
+    "password": "登录密码（与 username 一起配置后，Session 失效时自动登录）",
     "cookies": {
-      "session": "浏览器登录后的 session cookie"
+      "session": "可选：浏览器登录后的 session cookie"
     },
     "access_token": "可选：系统访问令牌（Session 过期时回退只读监控）"
   }
@@ -345,7 +347,8 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 ```
 
 每次执行时：
-- **签到、红包与活动监控**：读取 `/api/user/self`（余额）、`/api/user/checkin`（今日签到与积分余额）、`/api/activities/red-packets/active`（开放中/24 小时内即将开放的新年红包）及 `/api/lottery/campaigns`（仅提醒免费活动，不消耗积分抽奖）。站点开启 Cloudflare Turnstile 时，复用脚本里其他账号同一套 CloakBrowser 验证流程：签到页铸造 `action=checkin` 的 Turnstile token 后提交 `X-Turnstile-Token`；开放中且未领取的新年红包则在官网红包页完成领取。若站点未来关闭 Turnstile 则直接提交一次签到。
+- **住宅代理与自动登录**：`nianhuacloud` 默认启用 `CHECKIN_PROXY_URL`。在 GitHub Actions 中配置了 `FREE_PROXY_API_CONFIG` 时，会通过 Free Proxy 为账号分配独立住宅出口；验证失败等可重试错误会自动冷却当前节点并切换下一个住宅节点，但签到 POST 已提交或结果不确定时不会换节点重复提交，账号/凭证类错误也不会消耗节点。浏览器与 HTTP 请求都走同一出口。Session 缺失或过期且配置了 `username`/`password` 时，优先调用站点官方 Nianhua 回退验证码 API 登录，遇到 `grid` 等不支持题型时再回退到同出口的 CloakBrowser Turnstile 登录。
+- **签到、红包与活动监控**：读取 `/api/user/self`（余额）、`/api/user/checkin`（今日签到与积分余额）、`/api/activities/red-packets/active`（开放中/24 小时内即将开放的新年红包）及 `/api/lottery/campaigns`（仅提醒免费活动，不消耗积分抽奖）。站点开启 Cloudflare Turnstile 时，先尝试官方 Nianhua 回退验证码（PoW + checkbox/slider），不可用时再用 CloakBrowser 铸造 `action=checkin` 的 Turnstile token；若回退验证码 token 被站点拒绝，也会在同一住宅出口回退到 CloakBrowser Turnstile；遇到无法可靠识别的 3×3 `grid` 时明确报错、不猜测提交。签到最多提交一次 `POST /api/user/checkin`（唯一 `Idempotency-Key`），随后只用 GET 确认 `checked_in_today`；开放中且未领取的新年红包仍在官网红包页领取。若站点未来关闭 Turnstile 则直接提交一次签到。
 - **奖励商城积分自动兑换 API 额度**：读取 `/api/store/products`，按「每 1 美元所需积分最少」排序（优先高性价比限时特价，如 47 积分换 `$0.50`，其次常规 120 积分换 `$1.00`），通过 `/api/store/products/{id}/preview` 校验实时价格与库存后调用 `POST /api/store/orders` 自动兑换（可选环境变量 `NIANHUACLOUD_MAX_POINTS_PER_USD` 限制最高兑换单价）。
 
 ### Aotera

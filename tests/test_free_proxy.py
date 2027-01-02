@@ -136,3 +136,138 @@ def test_91token_rotates_free_proxy_node_on_failure_and_succeeds(monkeypatch, tm
 	assert '__cooldown__:fp:jp-a' in saved
 	assert saved['91Token-1117']['node'] == 'fp:jp-b'
 	assert saved['91Token-1117']['ip'] == '203.0.113.2'
+
+
+def test_nianhuacloud_rotates_free_proxy_node_on_failure_and_succeeds(monkeypatch, tmp_path):
+	state_file = tmp_path / 'assignments.json'
+	now = datetime(2027, 1, 2, 6, 0, tzinfo=timezone.utc)
+	nodes = [
+		{'id': 'th-a', 'ip_address': '10.0.0.1', 'ip_type': 'residential', 'status': 'ready', 'latency_ms': 5},
+		{'id': 'th-b', 'ip_address': '10.0.0.2', 'ip_type': 'residential', 'status': 'ready', 'latency_ms': 8},
+	]
+	ip_map = iter(['203.0.113.11', '203.0.113.12'])
+	cfg = FreeProxyConfig(base_url='https://example.test/api/v1', username='u', password='p', max_attempts=3)
+	rotator = FreeProxyRotator(
+		cfg,
+		state_file=state_file,
+		client=_make_mock_client(nodes),
+		now=lambda: now,
+		sleep=lambda _: None,
+	)
+
+	@contextmanager
+	def fake_active_proxy_node(node_name, *, account_name=''):
+		yield
+
+	attempts = []
+
+	async def fake_run_nianhua(account, account_name, provider_config):
+		attempts.append(account_name)
+		if len(attempts) == 1:
+			return False, None, {'success': False, 'check_in_error': 'Nianhua captcha grid'}
+		return True, {'quota': 1.0}, {'quota': 1.06}
+
+	monkeypatch.setattr(checkin, 'get_proxy_server', lambda use_proxy=True: 'http://127.0.0.1:7890')
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda include_unhealthy=False: ['家宽', 'Fast-B1-1'])
+	monkeypatch.setattr(checkin, 'probe_proxy_ip', lambda node, domain: next(ip_map))
+	monkeypatch.setattr(checkin, 'active_proxy_node', fake_active_proxy_node)
+	monkeypatch.setattr(checkin, 'run_nianhuacloud_check_in', fake_run_nianhua)
+
+	account = AccountConfig(
+		cookies={},
+		name='NianhuaCloud-thy1119',
+		provider='nianhuacloud',
+		api_user='13586',
+	)
+	provider = ProviderConfig(name='nianhuacloud', domain='https://api.nianhua.cloud', use_proxy=True)
+
+	success, _before, after = asyncio.run(
+		checkin._process_nianhuacloud_with_free_proxy(account, 'NianhuaCloud-thy1119', provider, rotator)
+	)
+	assert success is True
+	assert after == {'quota': 1.06}
+	assert attempts == ['NianhuaCloud-thy1119', 'NianhuaCloud-thy1119']
+
+	saved = json.loads(state_file.read_text(encoding='utf-8'))['nianhuacloud']
+	assert '__cooldown__:fp:th-a' in saved
+	assert saved['NianhuaCloud-thy1119']['node'] == 'fp:th-b'
+	assert saved['NianhuaCloud-thy1119']['ip'] == '203.0.113.12'
+
+
+def _run_nianhua_rotation_case(monkeypatch, tmp_path, failure_info: dict):
+	state_file = tmp_path / 'assignments.json'
+	now = datetime(2027, 1, 2, 6, 0, tzinfo=timezone.utc)
+	nodes = [
+		{'id': 'th-a', 'ip_address': '10.0.0.1', 'ip_type': 'residential', 'status': 'ready', 'latency_ms': 5},
+		{'id': 'th-b', 'ip_address': '10.0.0.2', 'ip_type': 'residential', 'status': 'ready', 'latency_ms': 8},
+	]
+	ip_map = iter(['203.0.113.11', '203.0.113.12'])
+	cfg = FreeProxyConfig(base_url='https://example.test/api/v1', username='u', password='p', max_attempts=3)
+	rotator = FreeProxyRotator(
+		cfg,
+		state_file=state_file,
+		client=_make_mock_client(nodes),
+		now=lambda: now,
+		sleep=lambda _: None,
+	)
+
+	@contextmanager
+	def fake_active_proxy_node(node_name, *, account_name=''):
+		yield
+
+	attempts = []
+
+	async def fake_run_nianhua(account, account_name, provider_config):
+		attempts.append(account_name)
+		return False, {'success': True, 'quota': 1.0}, failure_info
+
+	monkeypatch.setattr(checkin, 'get_proxy_server', lambda use_proxy=True: 'http://127.0.0.1:7890')
+	monkeypatch.setattr(checkin, 'get_mihomo_nodes', lambda include_unhealthy=False: ['家宽', 'Fast-B1-1'])
+	monkeypatch.setattr(checkin, 'probe_proxy_ip', lambda node, domain: next(ip_map))
+	monkeypatch.setattr(checkin, 'active_proxy_node', fake_active_proxy_node)
+	monkeypatch.setattr(checkin, 'run_nianhuacloud_check_in', fake_run_nianhua)
+
+	account = AccountConfig(
+		cookies={},
+		name='NianhuaCloud-thy1119',
+		provider='nianhuacloud',
+		api_user='13586',
+	)
+	provider = ProviderConfig(name='nianhuacloud', domain='https://api.nianhua.cloud', use_proxy=True)
+	success, _before, after = asyncio.run(
+		checkin._process_nianhuacloud_with_free_proxy(account, 'NianhuaCloud-thy1119', provider, rotator)
+	)
+	return success, after, attempts
+
+
+def test_nianhuacloud_does_not_rotate_when_submission_is_uncertain(monkeypatch, tmp_path):
+	success, after, attempts = _run_nianhua_rotation_case(
+		monkeypatch,
+		tmp_path,
+		{
+			'success': False,
+			'check_in_submitted': False,
+			'check_in_submission_uncertain': True,
+			'check_in_error': 'NianhuaCloud HTTP error: ReadTimeout',
+		},
+	)
+
+	assert success is False
+	assert after is not None and after['check_in_submission_uncertain'] is True
+	assert attempts == ['NianhuaCloud-thy1119']
+
+
+def test_nianhuacloud_does_not_rotate_on_credential_failure(monkeypatch, tmp_path):
+	success, after, attempts = _run_nianhua_rotation_case(
+		monkeypatch,
+		tmp_path,
+		{
+			'success': False,
+			'check_in_submitted': False,
+			'check_in_error': 'NianhuaCloud login failed (invalid_credentials)',
+		},
+	)
+
+	assert success is False
+	assert after is not None and 'invalid_credentials' in after['check_in_error']
+	assert attempts == ['NianhuaCloud-thy1119']

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -12,6 +13,7 @@ import pytest
 import checkin
 import checkin_october as rollback
 from utils.config import AccountConfig, AppConfig
+from utils.nianhua_captcha import NianhuaCaptchaError
 from utils.nianhuacloud import run_nianhuacloud_check_in
 from utils.notification_layout import group_account_report
 
@@ -37,6 +39,10 @@ def _stub_nianhua_browser(monkeypatch):
 				'red_packet_error': 'browser stub',
 			}
 		),
+	)
+	monkeypatch.setattr(
+		'utils.nianhuacloud.solve_nianhua_captcha',
+		AsyncMock(side_effect=NianhuaCaptchaError('captcha stub')),
 	)
 
 
@@ -92,7 +98,7 @@ def test_nianhuacloud_provider_and_workflow_slot_configured():
 	provider = _provider()
 	assert provider.domain == 'https://api.nianhua.cloud'
 	assert provider.api_user_key == 'X-Nianhua-User'
-	assert provider.use_proxy is False
+	assert provider.use_proxy is True
 	assert provider.checkin_turnstile is True
 	assert provider.turnstile_header == 'X-Turnstile-Token'
 	assert 'EXTRA_ACCOUNTS_168: ${{ secrets.EXTRA_ACCOUNTS_168 }}' in WORKFLOW.read_text(encoding='utf-8')
@@ -655,6 +661,7 @@ async def test_turnstile_enabled_uses_browser_token_and_claims_red_packet(monkey
 	async def fake_browser(**kwargs):
 		assert kwargs['need_checkin'] is True
 		assert kwargs['need_red_packet'] is True
+		assert kwargs['use_proxy'] is True
 		assert kwargs['site_key'] == '0x4AAAAAAERGudfmZBM9tWXZ'
 		state['checked'] = True
 		state['points'] = 32
@@ -682,3 +689,347 @@ async def test_turnstile_enabled_uses_browser_token_and_claims_red_packet(monkey
 	assert after['checked_in_today'] is True and after['check_in_submitted'] is True
 	assert '已领红包 2027元旦快乐 ¥1.88' in after['extra_note']
 	assert '积分 32' in after['extra_note']
+
+
+def _test_pow(number: int = 0) -> dict:
+	salt = 'auto-login-test'
+	return {
+		'salt': salt,
+		'challenge': hashlib.sha256(f'{salt}:{number}'.encode()).hexdigest(),
+		'max_number': 1000,
+	}
+
+
+async def test_session_expired_auto_logs_in_with_nianhua_captcha(monkeypatch):
+	from utils.nianhua_captcha import solve_nianhua_captcha
+
+	monkeypatch.setattr('utils.nianhuacloud.solve_nianhua_captcha', solve_nianhua_captcha)
+	login_posts: list[dict] = []
+	profile_calls = 0
+
+	def handler(request: httpx.Request) -> httpx.Response:
+		nonlocal profile_calls
+		path = request.url.path
+		if path == '/api/status':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'checkin_enabled': True,
+						'turnstile_check': True,
+						'turnstile_site_key': '0x4AAAAAAERGudfmZBM9tWXZ',
+					},
+				},
+			)
+		if path == '/api/user/self':
+			profile_calls += 1
+			cookie = request.headers.get('cookie', '')
+			if 'session=abc123' not in cookie:
+				return httpx.Response(401, json={'success': False, 'code': 'authentication_required'})
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'id': 13586, 'quota': 530000, 'used_quota': 0}},
+			)
+		if path == '/api/captcha/config':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {'enabled': True, 'provider': 'turnstile', 'fallback_provider': 'nianhua'},
+				},
+			)
+		if path == '/api/captcha/init':
+			body = json.loads(request.content)
+			assert body == {'action': 'login', 'fallback': True}
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'challenge_id': 'login-cid', 'pow': _test_pow()}},
+			)
+		if path == '/api/captcha/assess':
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'status': 'challenge', 'step': 'checkbox'}},
+			)
+		if path == '/api/captcha/verify':
+			body = json.loads(request.content)
+			assert body['challenge_id'] == 'login-cid'
+			assert body['step'] == 'checkbox'
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'status': 'passed', 'token': 'login-captcha-token'}},
+			)
+		if path == '/api/user/login':
+			body = json.loads(request.content)
+			login_posts.append(body)
+			assert request.headers.get('X-Turnstile-Token') == 'login-captcha-token'
+			assert body == {'username': 'thy1119', 'password': 'test-password', 'remember_me': True}
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'id': 13586}},
+				headers={'set-cookie': 'session=abc123; Path=/; HttpOnly; Secure'},
+			)
+		if path == '/api/user/checkin':
+			assert request.headers.get('X-Nianhua-User') == '13586'
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'enabled': True,
+						'policy_revision': '1',
+						'stats': {'checked_in_today': True, 'point_balance': 24},
+					},
+				},
+			)
+		if path == '/api/store/products':
+			return httpx.Response(200, json={'success': True, 'data': {'products': _default_products()}})
+		if path == '/api/activities/red-packets/active':
+			return httpx.Response(200, json={'success': True, 'data': {'campaigns': []}})
+		if path == '/api/lottery/campaigns':
+			return httpx.Response(200, json={'success': True, 'data': {'items': []}})
+		raise AssertionError(f'Unexpected request: {request.method} {request.url}')
+
+	monkeypatch.setattr('utils.nianhuacloud.httpx.AsyncClient', _make_client_factory(handler))
+	account = AccountConfig(
+		cookies={'session': 'expired-session'},
+		api_user='13586',
+		username='thy1119',
+		password='test-password',
+		provider='nianhuacloud',
+		name='NianhuaCloud-thy1119',
+	)
+	success, before, after = await run_nianhuacloud_check_in(account, 'NianhuaCloud-thy1119', _provider())
+
+	assert success is True
+	assert login_posts == [{'username': 'thy1119', 'password': 'test-password', 'remember_me': True}]
+	assert profile_calls >= 2
+	assert before == {'success': True, 'quota': 1.06, 'used_quota': 0.0}
+	assert after is not None and after['checked_in_today'] is True
+	assert 'Session Cookie 已过期' not in (after.get('check_in_error') or '')
+
+
+async def test_nianhua_captcha_checkin_submits_once_and_confirms(monkeypatch):
+	state = {'checked': False, 'points': 17}
+	post_count = 0
+	checkin_posts: list[dict] = []
+	monkeypatch.setattr(
+		'utils.nianhuacloud.solve_nianhua_captcha',
+		AsyncMock(return_value=('checkin-captcha-token', 'checkbox')),
+	)
+
+	def handler(request: httpx.Request) -> httpx.Response:
+		nonlocal post_count
+		path = request.url.path
+		if path == '/api/status':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'checkin_enabled': True,
+						'turnstile_check': True,
+						'turnstile_site_key': '0x4AAAAAAERGudfmZBM9tWXZ',
+					},
+				},
+			)
+		if path == '/api/user/self':
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'id': 13586, 'quota': 530000, 'used_quota': 0}},
+			)
+		if path == '/api/user/checkin' and request.method == 'GET':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'enabled': True,
+						'policy_revision': '1',
+						'stats': {'checked_in_today': state['checked'], 'point_balance': state['points']},
+					},
+				},
+			)
+		if path == '/api/user/checkin' and request.method == 'POST':
+			post_count += 1
+			body = json.loads(request.content)
+			checkin_posts.append(body)
+			assert body == {'action': 'daily', 'target_date': '', 'policy_revision': '1'}
+			assert request.headers.get('X-Turnstile-Token') == 'checkin-captcha-token'
+			assert request.headers.get('X-Nianhua-User') == '13586'
+			assert request.headers.get('Idempotency-Key', '').startswith('checkin-')
+			state['checked'] = True
+			state['points'] = 31
+			return httpx.Response(200, json={'success': True, 'data': {'points_awarded': 14}})
+		if path == '/api/store/products':
+			return httpx.Response(200, json={'success': True, 'data': {'products': _default_products()}})
+		if path == '/api/activities/red-packets/active':
+			return httpx.Response(200, json={'success': True, 'data': {'campaigns': []}})
+		if path == '/api/lottery/campaigns':
+			return httpx.Response(200, json={'success': True, 'data': {'items': []}})
+		raise AssertionError(f'Unexpected request: {request.method} {request.url}')
+
+	monkeypatch.setattr('utils.nianhuacloud.httpx.AsyncClient', _make_client_factory(handler))
+	account = AccountConfig(
+		cookies={'session': 'test-session'},
+		api_user='13586',
+		provider='nianhuacloud',
+		name='NianhuaCloud-thy1119',
+	)
+	success, before, after = await run_nianhuacloud_check_in(account, 'NianhuaCloud-thy1119', _provider())
+
+	assert success is True
+	assert post_count == 1
+	assert checkin_posts == [{'action': 'daily', 'target_date': '', 'policy_revision': '1'}]
+	assert before == {'success': True, 'quota': 1.06, 'used_quota': 0.0}
+	assert after is not None
+	assert after['checked_in_today'] is True
+	assert after['check_in_submitted'] is True
+	assert after['nianhuacloud']['points_balance'] == 31
+
+
+async def test_nianhua_captcha_token_rejected_falls_back_to_turnstile_browser(monkeypatch):
+	state = {'checked': False, 'points': 17}
+	post_count = 0
+	browser_calls = 0
+	monkeypatch.setattr(
+		'utils.nianhuacloud.solve_nianhua_captcha',
+		AsyncMock(return_value=('checkin-captcha-token', 'checkbox')),
+	)
+
+	def handler(request: httpx.Request) -> httpx.Response:
+		nonlocal post_count
+		path = request.url.path
+		if path == '/api/status':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'checkin_enabled': True,
+						'turnstile_check': True,
+						'turnstile_site_key': '0x4AAAAAAERGudfmZBM9tWXZ',
+					},
+				},
+			)
+		if path == '/api/user/self':
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'id': 13586, 'quota': 530000, 'used_quota': 0}},
+			)
+		if path == '/api/user/checkin' and request.method == 'GET':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'enabled': True,
+						'policy_revision': '1',
+						'stats': {'checked_in_today': state['checked'], 'point_balance': state['points']},
+					},
+				},
+			)
+		if path == '/api/user/checkin' and request.method == 'POST':
+			post_count += 1
+			assert request.headers.get('X-Turnstile-Token') == 'checkin-captcha-token'
+			return httpx.Response(200, json={'success': False, 'code': 'turnstile_failed'})
+		if path == '/api/store/products':
+			return httpx.Response(200, json={'success': True, 'data': {'products': _default_products()}})
+		if path == '/api/activities/red-packets/active':
+			return httpx.Response(200, json={'success': True, 'data': {'campaigns': []}})
+		if path == '/api/lottery/campaigns':
+			return httpx.Response(200, json={'success': True, 'data': {'items': []}})
+		raise AssertionError(f'Unexpected request: {request.method} {request.url}')
+
+	async def fake_browser(**kwargs):
+		nonlocal browser_calls
+		browser_calls += 1
+		assert kwargs['need_checkin'] is True
+		assert kwargs['use_proxy'] is True
+		state['checked'] = True
+		state['points'] = 31
+		return {
+			'checked_in_today': True,
+			'check_in_submitted': True,
+			'check_in_submission_uncertain': False,
+			'point_balance': 31,
+			'claimed_titles': [],
+			'checkin_error': None,
+			'red_packet_error': None,
+		}
+
+	monkeypatch.setattr('utils.nianhuacloud.httpx.AsyncClient', _make_client_factory(handler))
+	monkeypatch.setattr('utils.nianhuacloud.run_nianhua_browser_actions', fake_browser)
+	account = AccountConfig(
+		cookies={'session': 'test-session'},
+		api_user='13586',
+		provider='nianhuacloud',
+		name='NianhuaCloud-thy1119',
+	)
+	success, _before, after = await run_nianhuacloud_check_in(account, 'NianhuaCloud-thy1119', _provider())
+
+	assert success is True
+	assert post_count == 1
+	assert browser_calls == 1
+	assert after is not None
+	assert after['checked_in_today'] is True
+	assert after['check_in_submitted'] is True
+	assert after['nianhuacloud']['points_balance'] == 31
+
+
+async def test_checkin_post_timeout_marks_submission_uncertain(monkeypatch):
+	monkeypatch.setattr(
+		'utils.nianhuacloud.solve_nianhua_captcha',
+		AsyncMock(return_value=('checkin-captcha-token', 'checkbox')),
+	)
+
+	def handler(request: httpx.Request) -> httpx.Response:
+		path = request.url.path
+		if path == '/api/status':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'checkin_enabled': True,
+						'turnstile_check': True,
+						'turnstile_site_key': '0x4AAAAAAERGudfmZBM9tWXZ',
+					},
+				},
+			)
+		if path == '/api/user/self':
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'id': 13586, 'quota': 530000, 'used_quota': 0}},
+			)
+		if path == '/api/user/checkin' and request.method == 'GET':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'enabled': True,
+						'policy_revision': '1',
+						'stats': {'checked_in_today': False, 'point_balance': 17},
+					},
+				},
+			)
+		if path == '/api/user/checkin' and request.method == 'POST':
+			raise httpx.ReadTimeout('timed out', request=request)
+		if path == '/api/activities/red-packets/active':
+			return httpx.Response(200, json={'success': True, 'data': {'campaigns': []}})
+		raise AssertionError(f'Unexpected request: {request.method} {request.url}')
+
+	monkeypatch.setattr('utils.nianhuacloud.httpx.AsyncClient', _make_client_factory(handler))
+	account = AccountConfig(
+		cookies={'session': 'test-session'},
+		api_user='13586',
+		provider='nianhuacloud',
+		name='NianhuaCloud-thy1119',
+	)
+	success, _before, after = await run_nianhuacloud_check_in(account, 'NianhuaCloud-thy1119', _provider())
+
+	assert success is False
+	assert after is not None
+	assert after.get('check_in_submitted') is not True
+	assert after['check_in_submission_uncertain'] is True

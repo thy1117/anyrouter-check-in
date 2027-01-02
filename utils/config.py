@@ -655,7 +655,7 @@ class AppConfig:
 				user_info_path='/api/user/self',
 				auth_refresh_path=None,
 				api_user_key='X-Nianhua-User',
-				use_proxy=False,
+				use_proxy=True,
 				persist_profile=True,
 				checkin_turnstile=True,
 				turnstile_site_key='0x4AAAAAAERGudfmZBM9tWXZ',

@@ -2882,20 +2882,23 @@ def _get_free_proxy_rotator() -> FreeProxyRotator | None:
 	return _FREE_PROXY_ROTATOR
 
 
-async def _process_91token_with_free_proxy(
+async def _run_with_free_proxy_rotation(
 	account: AccountConfig,
 	account_name: str,
 	provider_config,
 	rotator: FreeProxyRotator,
+	runner,
+	label: str,
+	should_retry=None,
 ) -> tuple[bool, dict | None, dict | None]:
-	"""为 91Token 账号从 Free Proxy 池分配独立出口；失败即冷却该节点并自动切换下一个节点重试。"""
+	"""从 Free Proxy 池分配独立住宅出口；失败即冷却节点并自动切换下一个节点重试。"""
 	if not provider_config.use_proxy or not get_proxy_server(use_proxy=provider_config.use_proxy):
-		error = '91token requires a proxy with a verified distinct exit IP'
+		error = f'{label} requires a proxy with a verified distinct exit IP'
 		print(f'[FAILED] {account_name}: {error}')
 		return False, None, attach_check_in_error(None, error)
 	available_nodes = get_mihomo_nodes(include_unhealthy=True)
 	if rotator.config.proxy_node not in available_nodes:
-		error = f'91token Free Proxy gateway node "{rotator.config.proxy_node}" is not in the Mihomo pool'
+		error = f'{label} Free Proxy gateway node "{rotator.config.proxy_node}" is not in the Mihomo pool'
 		print(f'[FAILED] {account_name}: {error}')
 		return False, None, attach_check_in_error(None, error)
 
@@ -2916,11 +2919,13 @@ async def _process_91token_with_free_proxy(
 
 		try:
 			with active_proxy_node(rotator.config.proxy_node, account_name=account_name):
-				result = await run_91token_check_in(account, provider_config, turnstile_attempts=1)
+				result = await runner()
 		except ProxyNodeSwitchError as exc:
 			rotator.mark_used(account.provider, account_name, node_id, verified_ip, cooldown=True)
 			error = str(exc)
-			print(f'[WARN] {account_name}: Free Proxy "{node_id}" switch failed ({attempt}/{rotator.config.max_attempts}): {error}')
+			print(
+				f'[WARN] {account_name}: Free Proxy "{node_id}" switch failed ({attempt}/{rotator.config.max_attempts}): {error}'
+			)
 			last_result = (False, None, attach_check_in_error(None, error))
 			continue
 
@@ -2930,12 +2935,79 @@ async def _process_91token_with_free_proxy(
 
 		rotator.mark_used(account.provider, account_name, node_id, verified_ip, cooldown=True)
 		last_result = result
+		if should_retry is not None and not should_retry(result):
+			print(
+				f'[INFO] {account_name}: {label} failure is not retryable on another exit; stopping Free Proxy rotation'
+			)
+			return result
 		if attempt < rotator.config.max_attempts:
 			print(
-				f'[WARN] {account_name}: 91Token check-in failed on Free Proxy "{node_id}" '
+				f'[WARN] {account_name}: {label} check-in failed on Free Proxy "{node_id}" '
 				f'({attempt}/{rotator.config.max_attempts}), rotating to next node...'
 			)
-	return last_result or (False, None, attach_check_in_error(None, '91Token check-in failed across Free Proxy nodes'))
+	return last_result or (
+		False,
+		None,
+		attach_check_in_error(None, f'{label} check-in failed across Free Proxy nodes'),
+	)
+
+
+async def _process_91token_with_free_proxy(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+	rotator: FreeProxyRotator,
+) -> tuple[bool, dict | None, dict | None]:
+	return await _run_with_free_proxy_rotation(
+		account,
+		account_name,
+		provider_config,
+		rotator,
+		lambda: run_91token_check_in(account, provider_config, turnstile_attempts=1),
+		'91Token',
+	)
+
+
+async def _process_nianhuacloud_with_free_proxy(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+	rotator: FreeProxyRotator,
+) -> tuple[bool, dict | None, dict | None]:
+	return await _run_with_free_proxy_rotation(
+		account,
+		account_name,
+		provider_config,
+		rotator,
+		lambda: run_nianhuacloud_check_in(account, account_name, provider_config),
+		'NianhuaCloud',
+		should_retry=_should_retry_nianhuacloud_result,
+	)
+
+
+def _should_retry_nianhuacloud_result(result: tuple[bool, dict | None, dict | None]) -> bool:
+	_success, _before, after = result
+	if not isinstance(after, dict):
+		return True
+	if after.get('check_in_submitted') is True or after.get('check_in_submission_uncertain') is True:
+		return False
+	if after.get('checked_in_today') is True:
+		return False
+	error = str(after.get('check_in_error') or after.get('error') or '')
+	lowered = error.lower()
+	non_retryable_markers = (
+		'invalid_credentials',
+		'incorrect password',
+		'invalid password',
+		'account id is invalid',
+		'does not match configured',
+		'requires a session cookie',
+		'session cookie 已过期',
+		'read-only',
+		'今日签到未开放',
+		'规则不可用',
+	)
+	return not any(marker in lowered or marker in error for marker in non_retryable_markers)
 
 
 def resolve_account_proxy_node(account: AccountConfig, provider_config, provider_account_index: int) -> str | None:
@@ -3880,6 +3952,15 @@ async def check_in_account(
 		allowlist = _91token_proxy_allowlist()
 		if rotator is not None and (not allowlist or allowlist == [rotator.config.proxy_node]):
 			return await _process_91token_with_free_proxy(account, account_name, provider_config, rotator)
+	if account.provider == 'nianhuacloud':
+		try:
+			rotator = _get_free_proxy_rotator()
+		except ProxyNodeSwitchError as exc:
+			error = str(exc)
+			print(f'[FAILED] {account_name}: {error}')
+			return False, None, attach_check_in_error(None, error)
+		if rotator is not None:
+			return await _process_nianhuacloud_with_free_proxy(account, account_name, provider_config, rotator)
 
 	try:
 		target_proxy_node = resolve_account_proxy_node(account, provider_config, provider_account_index)

@@ -19,6 +19,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 
 from utils.config import AccountConfig, ProviderConfig
+from utils.nianhua_captcha import NianhuaCaptchaError, solve_nianhua_captcha
+from utils.proxy import get_proxy_server
 from utils.xiaobai_token_state import mask_tokens
 
 DEFAULT_TIMEZONE = 'Asia/Shanghai'
@@ -189,6 +191,11 @@ def _attach_error(info: dict[str, Any] | None, error: str | None) -> dict[str, A
 	result = dict(info) if info else {'success': False}
 	result['check_in_error'] = error
 	return result
+
+
+def _is_verification_error(value: str) -> bool:
+	lowered = value.lower()
+	return any(marker in lowered for marker in ('turnstile', 'captcha', 'verification', 'verify', '验证'))
 
 
 def _parse_eligible_wallet_products(
@@ -545,25 +552,32 @@ def _cookie_domain(domain: str) -> str:
 	return host
 
 
-async def _open_nianhua_browser(account_name: str, domain: str, session_cookie: str):
+async def _open_nianhua_browser(
+	account_name: str,
+	domain: str,
+	session_cookie: str | None = None,
+	*,
+	use_proxy: bool = False,
+):
 	"""Launch the same CloakBrowser stack used by other Turnstile providers."""
 	from utils.browser import launch_login_context, load_browser_login_settings, prepare_browser_page
 
 	settings = load_browser_login_settings(account_name, 'nianhuacloud', persist_profile=True)
-	context = await launch_login_context(settings, use_proxy=False)
-	await context.add_cookies(
-		[
-			{
-				'name': 'session',
-				'value': session_cookie,
-				'domain': _cookie_domain(domain),
-				'path': '/',
-				'httpOnly': True,
-				'secure': True,
-				'sameSite': 'Lax',
-			}
-		]
-	)
+	context = await launch_login_context(settings, use_proxy=use_proxy)
+	if session_cookie:
+		await context.add_cookies(
+			[
+				{
+					'name': 'session',
+					'value': session_cookie,
+					'domain': _cookie_domain(domain),
+					'path': '/',
+					'httpOnly': True,
+					'secure': True,
+					'sameSite': 'Lax',
+				}
+			]
+		)
 	page = await context.new_page()
 	await prepare_browser_page(page)
 	return context, page, settings
@@ -620,7 +634,7 @@ async def _complete_visible_turnstile(page, timeout_ms: int) -> bool:
 			break
 		await asyncio.sleep(0.4)
 	if box is None:
-		return True
+		return False
 
 	auto_deadline = min(deadline, time.monotonic() + 12)
 	clicked = False
@@ -648,11 +662,12 @@ async def _complete_visible_turnstile(page, timeout_ms: int) -> bool:
 	return clicked
 
 
-async def _mint_checkin_turnstile_token(
+async def _mint_turnstile_token(
 	page,
 	*,
 	account_name: str,
 	site_key: str,
+	action: str,
 ) -> tuple[str | None, str | None]:
 	from utils.browser import reset_turnstile_in_page, solve_turnstile_in_page
 
@@ -664,15 +679,34 @@ async def _mint_checkin_turnstile_token(
 				await page.reload(wait_until='domcontentloaded')
 			except Exception as exc:
 				print(f'[WARN] {account_name}: Page reload before Turnstile retry failed: {str(exc)[:80]}')
-		token, turnstile_error = await solve_turnstile_in_page(page, site_key, action='checkin')
+		token, turnstile_error = await solve_turnstile_in_page(
+			page,
+			site_key,
+			action=action,
+			continue_after_error=True,
+		)
 		if token:
-			print(f'[NETWORK] {account_name}: Turnstile token minted for check-in')
+			print(f'[NETWORK] {account_name}: Turnstile token minted for {action}')
 			await reset_turnstile_in_page(page)
 			return token, None
 		last_error = turnstile_error or last_error
 		print(f'[WARN] {account_name}: {last_error} (attempt {attempt}/{TURNSTILE_ATTEMPTS})')
 		await reset_turnstile_in_page(page)
 	return None, last_error
+
+
+async def _mint_checkin_turnstile_token(
+	page,
+	*,
+	account_name: str,
+	site_key: str,
+) -> tuple[str | None, str | None]:
+	return await _mint_turnstile_token(
+		page,
+		account_name=account_name,
+		site_key=site_key,
+		action='checkin',
+	)
 
 
 async def _submit_checkin_in_page(
@@ -704,6 +738,237 @@ async def _submit_checkin_in_page(
 		json_body={'action': 'daily', 'target_date': '', 'policy_revision': policy_revision},
 	)
 	return status, _parse_json_body(body, 'check-in submit', status)
+
+
+async def _submit_checkin_once(
+	client: httpx.AsyncClient,
+	*,
+	domain: str,
+	api_user: str,
+	api_user_key: str,
+	policy_revision: str,
+	turnstile_token: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+	headers = _user_headers(
+		domain,
+		api_user,
+		api_user_key=api_user_key,
+		referer_path='/activities',
+		is_post=True,
+		idempotency_key=f'checkin-{uuid.uuid4()}',
+	)
+	if turnstile_token:
+		headers['X-Turnstile-Token'] = turnstile_token
+	response = await client.post(
+		'/api/user/checkin',
+		headers=headers,
+		json={'action': 'daily', 'target_date': '', 'policy_revision': policy_revision},
+	)
+	return response.status_code, _parse_json(response, 'check-in submit')
+
+
+async def _confirm_checkin_status(
+	client: httpx.AsyncClient,
+	provider_config: ProviderConfig,
+	month: str,
+	headers: dict[str, str],
+	*,
+	attempts: int = 3,
+) -> tuple[bool, int | None]:
+	checked_in = False
+	point_balance: int | None = None
+	for attempt in range(max(1, attempts)):
+		response = await client.get(
+			provider_config.check_in_status_path or '/api/user/checkin',
+			params={'month': month},
+			headers=headers,
+		)
+		data = _require_ok_data(response, 'check-in confirm')
+		raw_stats = data.get('stats')
+		stats: dict[str, Any] = raw_stats if isinstance(raw_stats, dict) else {}
+		checked_in = stats.get('checked_in_today') is True
+		parsed_points = _parse_nonneg_int(stats.get('point_balance'))
+		if parsed_points is not None:
+			point_balance = parsed_points
+		if checked_in or attempt + 1 >= attempts:
+			break
+		await asyncio.sleep(1.0)
+	return checked_in, point_balance
+
+
+async def _fetch_captcha_config(client: httpx.AsyncClient) -> dict[str, Any]:
+	try:
+		response = await client.get('/api/captcha/config', headers={'Accept': 'application/json'})
+		payload = _parse_json(response, 'captcha config')
+		data = payload.get('data')
+		if response.status_code == 200 and payload.get('success') is True and isinstance(data, dict):
+			return data
+	except (httpx.HTTPError, NianhuaCloudError):
+		pass
+	return {}
+
+
+async def _post_login_with_token(
+	client: httpx.AsyncClient,
+	*,
+	domain: str,
+	username: str,
+	password: str,
+	turnstile_token: str | None,
+) -> str:
+	headers = {
+		'Accept': 'application/json',
+		'Content-Type': 'application/json',
+		'Origin': domain,
+		'Referer': f'{domain}/login',
+	}
+	if turnstile_token:
+		headers['X-Turnstile-Token'] = turnstile_token
+	response = await client.post(
+		'/api/user/login',
+		headers=headers,
+		json={'username': username, 'password': password, 'remember_me': True},
+	)
+	payload = _parse_json(response, 'login')
+	if response.status_code != 200 or payload.get('success') is not True:
+		code = str(payload.get('code') or payload.get('message') or response.status_code).strip()
+		raise NianhuaCloudError(f'NianhuaCloud login failed ({code})')
+	session = (client.cookies.get('session') or '').strip()
+	if not session:
+		raise NianhuaCloudError('NianhuaCloud login did not return a session cookie')
+	return session
+
+
+async def _login_nianhuacloud_in_browser(
+	account_name: str,
+	domain: str,
+	username: str,
+	password: str,
+	site_key: str,
+	*,
+	use_proxy: bool,
+) -> str:
+	from utils.browser import request_in_page
+
+	context = None
+	try:
+		context, page, settings = await _open_nianhua_browser(
+			account_name,
+			domain,
+			session_cookie=None,
+			use_proxy=use_proxy,
+		)
+		try:
+			await context.clear_cookies()
+		except Exception:
+			pass
+		await _goto_nianhua_page(page, f'{domain}/login', settings.wait_timeout_ms)
+		token, error = await _mint_turnstile_token(
+			page,
+			account_name=account_name,
+			site_key=site_key,
+			action='login',
+		)
+		if not token:
+			raise NianhuaCloudError(error or 'Turnstile login token was not obtained')
+		headers = _in_page_headers(
+			{
+				'Accept': 'application/json',
+				'Content-Type': 'application/json',
+				'X-Turnstile-Token': token,
+			}
+		)
+		status, body = await request_in_page(
+			page,
+			'/api/user/login',
+			method='POST',
+			headers=headers,
+			json_body={'username': username, 'password': password, 'remember_me': True},
+		)
+		payload = _parse_json_body(body, 'login', status)
+		if status != 200 or payload.get('success') is not True:
+			code = str(payload.get('code') or payload.get('message') or status).strip()
+			raise NianhuaCloudError(f'NianhuaCloud browser login failed ({code})')
+		cookies = await context.cookies(f'{domain}/')
+		session = next(
+			(str(item.get('value') or '') for item in cookies if item.get('name') == 'session'),
+			'',
+		).strip()
+		if not session:
+			raise NianhuaCloudError('NianhuaCloud browser login did not return a session cookie')
+		print(f'[SUCCESS] {account_name}: Logged in automatically via Turnstile')
+		return session
+	finally:
+		if context is not None:
+			await context.close()
+
+
+async def _login_nianhuacloud(
+	client: httpx.AsyncClient,
+	*,
+	account_name: str,
+	domain: str,
+	username: str,
+	password: str,
+	turnstile_required: bool,
+	site_key: str,
+	use_proxy: bool,
+) -> str:
+	captcha_config = await _fetch_captcha_config(client)
+	provider = str(captcha_config.get('provider') or '').strip().lower()
+	enabled = captcha_config.get('enabled') is not False and provider != 'off'
+	if not enabled:
+		return await _post_login_with_token(
+			client,
+			domain=domain,
+			username=username,
+			password=password,
+			turnstile_token=None,
+		)
+
+	captcha_error = ''
+	login_token: str | None = None
+	try:
+		login_token, step = await solve_nianhua_captcha(client, 'login')
+		print(f'[INFO] {account_name}: Nianhua login captcha passed ({step})')
+	except NianhuaCaptchaError as exc:
+		captcha_error = str(exc)
+		print(f'[WARN] {account_name}: Nianhua login captcha unavailable: {captcha_error}')
+
+	if login_token:
+		try:
+			return await _post_login_with_token(
+				client,
+				domain=domain,
+				username=username,
+				password=password,
+				turnstile_token=login_token,
+			)
+		except NianhuaCloudError as exc:
+			lowered = str(exc).lower()
+			if not any(marker in lowered for marker in ('turnstile', 'captcha')) or not (
+				turnstile_required and site_key and provider != 'nianhua'
+			):
+				raise
+			captcha_error = str(exc)
+			print(f'[WARN] {account_name}: Nianhua login token rejected; trying Turnstile')
+
+	if turnstile_required and site_key and provider != 'nianhua':
+		try:
+			return await _login_nianhuacloud_in_browser(
+				account_name,
+				domain,
+				username,
+				password,
+				site_key,
+				use_proxy=use_proxy,
+			)
+		except Exception as exc:
+			detail = f'Nianhua: {captcha_error}; Turnstile: {exc}' if captcha_error else f'Turnstile: {exc}'
+			raise NianhuaCloudError(f'NianhuaCloud login verification failed ({detail})') from exc
+	raise NianhuaCloudError(
+		f'NianhuaCloud login verification failed ({captcha_error or "no captcha provider available"})'
+	)
 
 
 async def _read_checkin_status_in_page(
@@ -804,6 +1069,7 @@ async def run_nianhua_browser_actions(
 	month: str,
 	need_checkin: bool,
 	need_red_packet: bool,
+	use_proxy: bool = False,
 ) -> dict[str, Any]:
 	"""Complete Turnstile-gated check-in and red-packet claim in CloakBrowser.
 
@@ -815,6 +1081,7 @@ async def run_nianhua_browser_actions(
 	result: dict[str, Any] = {
 		'checked_in_today': False,
 		'check_in_submitted': False,
+		'check_in_submission_uncertain': False,
 		'point_balance': None,
 		'claimed_titles': [],
 		'checkin_error': None,
@@ -822,73 +1089,53 @@ async def run_nianhua_browser_actions(
 	}
 	context = None
 	try:
-		context, page, settings = await _open_nianhua_browser(account_name, domain, session_cookie)
+		context, page, settings = await _open_nianhua_browser(
+			account_name,
+			domain,
+			session_cookie,
+			use_proxy=use_proxy,
+		)
 		if need_checkin:
 			print(f'[PROCESSING] {account_name}: Starting browser for NianhuaCloud check-in...')
 			await _goto_nianhua_page(page, f'{domain}/activities', settings.wait_timeout_ms)
-			# Prefer the official check-in card: the site widget already uses action=checkin,
-			# which is the same Turnstile path that succeeded for the red-packet claim.
-			stats: dict[str, Any] = {}
-			for attempt in range(1, TURNSTILE_ATTEMPTS + 1):
-				if attempt > 1:
-					await asyncio.sleep(TURNSTILE_RETRY_DELAY_SECONDS)
-					await _goto_nianhua_page(page, f'{domain}/activities', settings.wait_timeout_ms)
-				clicked = await _click_named_button(page, CHECKIN_BUTTON_NAMES)
-				if clicked:
-					print(
-						f'[INFO] {account_name}: Clicked official check-in button (attempt {attempt}/{TURNSTILE_ATTEMPTS})'
-					)
-					solved = await _complete_visible_turnstile(page, 35_000)
-					if not solved:
-						print(f'[WARN] {account_name}: Official Turnstile challenge did not complete')
-				else:
-					print(f'[WARN] {account_name}: Official check-in button was not found')
-
-				deadline = time.monotonic() + 20
-				while True:
-					confirm = await _read_checkin_status_in_page(page, month, domain, api_user, api_user_key)
-					raw_stats = confirm.get('stats')
-					stats = raw_stats if isinstance(raw_stats, dict) else {}
-					result['checked_in_today'] = stats.get('checked_in_today') is True
-					parsed_points = _parse_nonneg_int(stats.get('point_balance'))
-					if parsed_points is not None:
-						result['point_balance'] = parsed_points
-					if result['checked_in_today'] or time.monotonic() >= deadline:
-						break
-					await asyncio.sleep(1.5)
-				if result['checked_in_today']:
-					break
-				print(
-					f'[WARN] {account_name}: Official check-in not confirmed (attempt {attempt}/{TURNSTILE_ATTEMPTS})'
-				)
-
-			if not result['checked_in_today'] and site_key:
+			if site_key:
 				token, token_error = await _mint_checkin_turnstile_token(
 					page, account_name=account_name, site_key=site_key
 				)
 				if token:
-					status, payload = await _submit_checkin_in_page(
-						page,
-						domain=domain,
-						api_user=api_user,
-						api_user_key=api_user_key,
-						policy_revision=policy_revision,
-						turnstile_token=token,
-					)
+					try:
+						status, payload = await _submit_checkin_in_page(
+							page,
+							domain=domain,
+							api_user=api_user,
+							api_user_key=api_user_key,
+							policy_revision=policy_revision,
+							turnstile_token=token,
+						)
+					except Exception:
+						result['check_in_submission_uncertain'] = True
+						raise
+					if status >= 500 or status == 408:
+						result['check_in_submission_uncertain'] = True
 					if status not in (200, 201) or payload.get('success') is not True:
 						code = str(payload.get('code') or payload.get('message') or status)
-						result['checkin_error'] = f'签到提交失败（{code}）'
+						if code == 'checkin_duplicate_day':
+							result['check_in_submitted'] = True
+						else:
+							result['checkin_error'] = f'签到提交失败（{code}）'
 					else:
 						result['check_in_submitted'] = True
 					confirm = await _read_checkin_status_in_page(page, month, domain, api_user, api_user_key)
 					raw_stats = confirm.get('stats')
-					stats = raw_stats if isinstance(raw_stats, dict) else {}
+					stats: dict[str, Any] = raw_stats if isinstance(raw_stats, dict) else {}
 					result['checked_in_today'] = stats.get('checked_in_today') is True
 					parsed_points = _parse_nonneg_int(stats.get('point_balance'))
 					if parsed_points is not None:
 						result['point_balance'] = parsed_points
 				else:
 					result['checkin_error'] = token_error or 'Turnstile token was not obtained'
+			else:
+				result['checkin_error'] = 'Turnstile site key is empty'
 
 			if result['checked_in_today']:
 				result['checkin_error'] = None
@@ -950,9 +1197,9 @@ async def run_nianhuacloud_check_in(
 ) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
 	"""Run NianhuaCloud daily check-in, red-packet claim, monitor, and store auto-redeem.
 
-	When Turnstile is enabled, reuse the same CloakBrowser solver as the other
-	accounts in this script. Check-in submits the official ``X-Turnstile-Token``
-	header; red packets are claimed on the official page.
+	Prefer the official Nianhua fallback captcha API, then the Turnstile browser
+	path. Check-in submits at most one POST with a unique idempotency key and is
+	confirmed with a subsequent GET.
 	"""
 	domain = provider_config.domain.rstrip('/')
 	api_user_key = provider_config.api_user_key or 'X-Nianhua-User'
@@ -960,17 +1207,22 @@ async def run_nianhuacloud_check_in(
 	session_cookie = (cookies.get('session') or '').strip() or None
 	access_token = (account.access_token or '').strip() or None
 	api_user = str(account.api_user or '').strip()
+	login_identifier = (account.get_login_identifier() or '').strip()
+	login_password = account.password or ''
 
-	mask_tokens(session_cookie, access_token)
+	mask_tokens(session_cookie, access_token, login_password if login_password else None)
 
 	if api_user and not re.fullmatch(r'[1-9][0-9]*', api_user):
 		return False, None, _attach_error(None, 'NianhuaCloud account ID is invalid')
-	if not session_cookie and not (access_token and api_user):
+	has_login = bool(login_identifier and login_password)
+	if not session_cookie and not (access_token and api_user) and not has_login:
 		return (
 			False,
 			None,
 			_attach_error(
-				None, 'NianhuaCloud requires a session cookie (or access_token + api_user for read-only monitor)'
+				None,
+				'NianhuaCloud requires a session cookie, username/password, '
+				'or access_token + api_user for read-only monitor',
 			),
 		)
 
@@ -978,60 +1230,107 @@ async def run_nianhuacloud_check_in(
 	after: dict[str, Any] | None = None
 	session_valid = False
 	session_expired = False
+	login_error: str | None = None
+	checked_in_today = False
+	point_balance = 0
+	checkin_submitted = False
+	checkin_submission_uncertain = False
+	proxy_url = get_proxy_server(use_proxy=provider_config.use_proxy)
+	client_kwargs: dict[str, Any] = {
+		'base_url': domain,
+		'headers': {'Accept': 'application/json', 'User-Agent': USER_AGENT},
+		'trust_env': False,
+		'follow_redirects': False,
+		'timeout': 30.0,
+	}
+	if proxy_url:
+		client_kwargs['proxy'] = proxy_url
 
 	try:
-		async with httpx.AsyncClient(
-			base_url=domain,
-			headers={'Accept': 'application/json', 'User-Agent': USER_AGENT},
-			trust_env=False,
-			follow_redirects=False,
-			timeout=30.0,
-		) as client:
-			# 1. Authenticate session cookie via GET /api/user/self (MUST omit X-Nianhua-User).
-			if session_cookie:
-				client.cookies.set('session', session_cookie)
-				self_resp = await client.get(
-					provider_config.user_info_path,
-					headers={'Accept': 'application/json', 'User-Agent': USER_AGENT, 'Referer': f'{domain}/activities'},
-				)
-				if self_resp.status_code == 200:
-					profile = _require_ok_data(self_resp, 'profile')
-					profile_id = profile.get('id')
-					if type(profile_id) is not int or profile_id <= 0:
-						raise NianhuaCloudError('NianhuaCloud profile returned an invalid user ID')
-					if api_user and str(profile_id) != api_user:
-						raise NianhuaCloudError('NianhuaCloud session user does not match configured api_user')
-					api_user = str(profile_id)
-					quota, used = _parse_quota_pair(profile)
-					before = {'success': True, 'quota': quota, 'used_quota': used}
-					session_valid = True
-					print(f'[INFO] {account_name}: Session authenticated (uid={api_user}, balance=${quota:.2f})')
-				elif self_resp.status_code in (401, 403):
-					session_expired = True
-					client.cookies.clear()
-					print(f'[WARN] {account_name}: Session cookie expired (HTTP {self_resp.status_code})')
-					if access_token and api_user:
-						client.headers['Authorization'] = f'Bearer {access_token}'
-						print(f'[INFO] {account_name}: Falling back to read-only access_token for monitoring')
-					else:
-						return (
-							False,
-							None,
-							_attach_error(None, 'Session Cookie 已过期，请在浏览器重新登录后更新'),
-						)
-				else:
-					raise NianhuaCloudError(f'NianhuaCloud profile check failed (HTTP {self_resp.status_code})')
-			else:
-				assert access_token is not None
-				client.headers['Authorization'] = f'Bearer {access_token}'
+		async with httpx.AsyncClient(**client_kwargs) as client:
 
-			# 2. Read public site status for Turnstile flag.
+			async def fetch_session_profile(cookie: str) -> tuple[dict[str, Any] | None, int]:
+				client.cookies.clear()
+				client.cookies.set('session', cookie)
+				response = await client.get(
+					provider_config.user_info_path,
+					headers={
+						'Accept': 'application/json',
+						'User-Agent': USER_AGENT,
+						'Referer': f'{domain}/activities',
+					},
+				)
+				if response.status_code == 200:
+					return _require_ok_data(response, 'profile'), 200
+				return None, response.status_code
+
+			def apply_profile(profile: dict[str, Any]) -> None:
+				nonlocal api_user, before, session_valid, session_expired
+				profile_id = profile.get('id')
+				if type(profile_id) is not int or profile_id <= 0:
+					raise NianhuaCloudError('NianhuaCloud profile returned an invalid user ID')
+				if api_user and str(profile_id) != api_user:
+					raise NianhuaCloudError('NianhuaCloud session user does not match configured api_user')
+				api_user = str(profile_id)
+				quota, used = _parse_quota_pair(profile)
+				before = {'success': True, 'quota': quota, 'used_quota': used}
+				session_valid = True
+				session_expired = False
+				print(f'[INFO] {account_name}: Session authenticated (uid={api_user}, balance=${quota:.2f})')
+
+			# 1. Read public site status for Turnstile and login captcha choice.
 			status_resp = await client.get('/api/status')
 			site_status = _require_ok_data(status_resp, 'site status')
 			turnstile_required = site_status.get('turnstile_check') is not False
 			turnstile_site_key = str(site_status.get('turnstile_site_key') or '').strip()
 
-			# 3. Read daily check-in status and points balance.
+			# 2. Authenticate session cookie via GET /api/user/self (MUST omit X-Nianhua-User).
+			if session_cookie:
+				profile, status_code = await fetch_session_profile(session_cookie)
+				if profile is not None:
+					apply_profile(profile)
+				elif status_code in (401, 403):
+					session_expired = True
+					client.cookies.clear()
+					print(f'[WARN] {account_name}: Session cookie expired (HTTP {status_code})')
+				else:
+					raise NianhuaCloudError(f'NianhuaCloud profile check failed (HTTP {status_code})')
+
+			# 3. Auto-login with username/password when the configured session is unusable.
+			if not session_valid and has_login:
+				try:
+					new_session = await _login_nianhuacloud(
+						client,
+						account_name=account_name,
+						domain=domain,
+						username=login_identifier,
+						password=login_password,
+						turnstile_required=turnstile_required,
+						site_key=turnstile_site_key,
+						use_proxy=provider_config.use_proxy,
+					)
+					profile, status_code = await fetch_session_profile(new_session)
+					if profile is None:
+						raise NianhuaCloudError(f'NianhuaCloud login session was rejected (HTTP {status_code})')
+					session_cookie = new_session
+					apply_profile(profile)
+					print(
+						f'[SUCCESS] {account_name}: Auto-login succeeded '
+						f'(uid={api_user}, balance=${before["quota"]:.2f})'
+					)
+				except (httpx.HTTPError, NianhuaCloudError) as exc:
+					login_error = str(exc)
+					print(f'[WARN] {account_name}: Automatic login failed: {login_error}')
+					client.cookies.clear()
+
+			if not session_valid and access_token and api_user:
+				client.headers['Authorization'] = f'Bearer {access_token}'
+				print(f'[INFO] {account_name}: Falling back to read-only access_token for monitoring')
+			elif not session_valid and not access_token:
+				detail = login_error or 'Session Cookie 已过期，请在浏览器重新登录后更新'
+				return False, None, _attach_error(None, detail)
+
+			# 4. Read daily check-in status and points balance.
 			month = _current_month()
 			checkin_headers = _user_headers(domain, api_user, api_user_key=api_user_key)
 			checkin_resp = await client.get(
@@ -1046,14 +1345,39 @@ async def run_nianhuacloud_check_in(
 			point_balance = _parse_nonneg_int(stats.get('point_balance'))
 			if point_balance is None:
 				point_balance = await _fetch_point_balance(client, domain, api_user, api_user_key, 0)
-			checkin_submitted = False
 
 			browser_result: dict[str, Any] | None = None
-			need_browser_checkin = (
-				not checked_in_today and turnstile_required and session_valid and checkin_data.get('enabled') is True
-			)
+			need_browser_checkin = False
+			checkin_error: str | None = None
 			policy_revision = str(checkin_data.get('policy_revision') or '').strip()
+			checkin_enabled = checkin_data.get('enabled') is True
 			need_red_packet = False
+
+			async def submit_checkin_once(turnstile_token: str | None = None) -> tuple[bool, str | None, bool]:
+				nonlocal checkin_submitted, checkin_submission_uncertain
+				try:
+					status_code, payload = await _submit_checkin_once(
+						client,
+						domain=domain,
+						api_user=api_user,
+						api_user_key=api_user_key,
+						policy_revision=policy_revision,
+						turnstile_token=turnstile_token,
+					)
+				except httpx.HTTPError:
+					checkin_submission_uncertain = True
+					raise
+				if status_code in (200, 201) and payload.get('success') is True:
+					checkin_submitted = True
+					return True, None, False
+				code = str(payload.get('code') or payload.get('message') or status_code).strip()
+				if code == 'checkin_duplicate_day':
+					checkin_submitted = True
+					return True, None, False
+				if status_code >= 500 or status_code == 408:
+					checkin_submission_uncertain = True
+				return False, code, _is_verification_error(code)
+
 			if session_valid:
 				try:
 					peek_resp = await client.get(
@@ -1076,49 +1400,56 @@ async def run_nianhuacloud_check_in(
 
 			if checked_in_today:
 				print(f'[SUCCESS] {account_name}: Today check-in confirmed (points={point_balance})')
-			elif not turnstile_required and session_valid and checkin_data.get('enabled') is True:
-				if policy_revision and policy_revision != '0':
+			elif not session_valid:
+				print(f'[INFO] {account_name}: Not checked in today; read-only monitoring cannot submit check-in')
+			elif not checkin_enabled or not policy_revision or policy_revision == '0':
+				checkin_error = '今日签到未开放或规则不可用'
+			elif not turnstile_required:
+				submitted, code, _verification_failed = await submit_checkin_once()
+				if not submitted:
+					checkin_error = f'签到提交失败（{code}）'
+				checked_in_today, updated_pts = await _confirm_checkin_status(
+					client, provider_config, month, checkin_headers
+				)
+				if updated_pts is not None:
+					point_balance = updated_pts
+				if checked_in_today:
 					checkin_submitted = True
-					post_headers = _user_headers(
-						domain,
-						api_user,
-						api_user_key=api_user_key,
-						referer_path='/activities',
-						is_post=True,
-						idempotency_key=f'checkin-{uuid.uuid4()}',
+					checkin_error = None
+					print(f'[SUCCESS] {account_name}: Daily check-in submitted and confirmed (points={point_balance})')
+			else:
+				captcha_token: str | None = None
+				try:
+					captcha_token, captcha_step = await solve_nianhua_captcha(client, 'checkin')
+					print(f'[INFO] {account_name}: Nianhua fallback captcha passed ({captcha_step})')
+				except (NianhuaCaptchaError, httpx.HTTPError) as exc:
+					print(f'[WARN] {account_name}: Nianhua fallback captcha unavailable: {exc}')
+				if captcha_token:
+					submitted, code, verification_failed = await submit_checkin_once(captcha_token)
+					if not submitted:
+						checkin_error = f'签到提交失败（{code}）'
+						if verification_failed and turnstile_site_key:
+							need_browser_checkin = True
+							print(
+								f'[WARN] {account_name}: Nianhua check-in token rejected ({code}); '
+								'trying Turnstile browser'
+							)
+					checked_in_today, updated_pts = await _confirm_checkin_status(
+						client, provider_config, month, checkin_headers
 					)
-					await client.post(
-						provider_config.sign_in_path or '/api/user/checkin',
-						headers=post_headers,
-						json={'action': 'daily', 'target_date': '', 'policy_revision': policy_revision},
-					)
-					confirm_resp = await client.get(
-						provider_config.check_in_status_path or '/api/user/checkin',
-						params={'month': month},
-						headers=checkin_headers,
-					)
-					confirm_data = _require_ok_data(confirm_resp, 'check-in confirm')
-					raw_confirm_stats = confirm_data.get('stats')
-					confirm_stats: dict[str, Any] = raw_confirm_stats if isinstance(raw_confirm_stats, dict) else {}
-					checked_in_today = confirm_stats.get('checked_in_today') is True
-					updated_pts = _parse_nonneg_int(confirm_stats.get('point_balance'))
 					if updated_pts is not None:
 						point_balance = updated_pts
 					if checked_in_today:
+						checkin_submitted = True
+						checkin_error = None
+						need_browser_checkin = False
 						print(
 							f'[SUCCESS] {account_name}: Daily check-in submitted and confirmed (points={point_balance})'
 						)
-			elif not need_browser_checkin:
-				print(
-					f'[INFO] {account_name}: Not checked in today; Turnstile is active '
-					f'(turnstile_check={turnstile_required}); skipping automated submission'
-				)
+				else:
+					need_browser_checkin = True
 
-			if (
-				session_cookie
-				and session_valid
-				and ((need_browser_checkin and policy_revision and policy_revision != '0') or need_red_packet)
-			):
+			if session_cookie and session_valid and (need_browser_checkin or need_red_packet):
 				browser_result = await run_nianhua_browser_actions(
 					account_name=account_name,
 					domain=domain,
@@ -1128,25 +1459,29 @@ async def run_nianhuacloud_check_in(
 					site_key=turnstile_site_key,
 					policy_revision=policy_revision,
 					month=month,
-					need_checkin=need_browser_checkin and bool(policy_revision and policy_revision != '0'),
+					need_checkin=need_browser_checkin,
 					need_red_packet=need_red_packet,
+					use_proxy=provider_config.use_proxy,
 				)
 				if need_browser_checkin:
-					checkin_submitted = bool(browser_result.get('check_in_submitted'))
+					checkin_submitted = bool(browser_result.get('check_in_submitted')) or checkin_submitted
+					checkin_submission_uncertain = (
+						checkin_submission_uncertain or browser_result.get('check_in_submission_uncertain') is True
+					)
 					checked_in_today = browser_result.get('checked_in_today') is True
 					updated_pts = _parse_nonneg_int(browser_result.get('point_balance'))
 					if updated_pts is not None:
 						point_balance = updated_pts
-					if not checked_in_today:
-						print(
-							f'[INFO] {account_name}: Browser check-in did not confirm '
-							f'({browser_result.get("checkin_error") or "unknown"})'
-						)
+					if checked_in_today:
+						checkin_error = None
+					else:
+						checkin_error = str(browser_result.get('checkin_error') or checkin_error or '').strip()
+						print(f'[INFO] {account_name}: Browser check-in did not confirm ({checkin_error or "unknown"})')
 				claimed_titles = browser_result.get('claimed_titles') or []
 				if claimed_titles:
 					print(f'[SUCCESS] {account_name}: Claimed red packet(s): {", ".join(claimed_titles)}')
 
-			# 4. Option B: Check store products and auto-redeem points -> API wallet quota.
+			# 5. Option B: Check store products and auto-redeem points -> API wallet quota.
 			store_resp = await client.get(
 				'/api/store/products',
 				params={'page': '1', 'page_size': '50'},
@@ -1181,7 +1516,7 @@ async def run_nianhuacloud_check_in(
 						'但需有效 Session Cookie 才能自动下单'
 					)
 
-			# 5. Option A: Monitor red packets and free active lotteries.
+			# 6. Option A: Monitor red packets and free active lotteries.
 			urgent_alerts, info_notes = await _monitor_activities(
 				client,
 				account_name=account_name,
@@ -1191,7 +1526,7 @@ async def run_nianhuacloud_check_in(
 				session_valid=session_valid,
 			)
 
-			# 6. Build concise status summary notes and re-read final balance.
+			# 7. Build concise status summary notes and re-read final balance.
 			note_parts: list[str] = []
 			claimed_titles = (browser_result or {}).get('claimed_titles') or []
 			if claimed_titles:
@@ -1226,6 +1561,7 @@ async def run_nianhuacloud_check_in(
 					'used_quota': final_used,
 					'checked_in_today': checked_in_today,
 					'check_in_submitted': checkin_submitted,
+					'check_in_submission_uncertain': checkin_submission_uncertain,
 					'extra_note': extra_note,
 					'nianhuacloud': {
 						'points_balance': point_balance,
@@ -1237,11 +1573,12 @@ async def run_nianhuacloud_check_in(
 
 			issues: list[str] = []
 			if session_expired:
-				issues.append('Session Cookie 已过期，请更新 Cookie')
+				detail = f'：{login_error}' if login_error else '，请更新 Cookie'
+				issues.append(f'Session Cookie 已过期{detail}')
 			if not checked_in_today:
-				browser_checkin_error = str((browser_result or {}).get('checkin_error') or '').strip()
-				if browser_checkin_error:
-					issues.append(f'今日未签到（{browser_checkin_error}）')
+				final_checkin_error = str((browser_result or {}).get('checkin_error') or checkin_error or '').strip()
+				if final_checkin_error:
+					issues.append(f'今日未签到（{final_checkin_error}）')
 				elif turnstile_required:
 					issues.append(f'今日未签到（Turnstile 未完成：{domain}/activities）')
 				elif not session_valid:
@@ -1273,4 +1610,11 @@ async def run_nianhuacloud_check_in(
 	except (httpx.HTTPError, httpx.InvalidURL, NianhuaCloudError) as exc:
 		error = str(exc) if isinstance(exc, NianhuaCloudError) else f'NianhuaCloud HTTP error: {type(exc).__name__}'
 		print(f'[FAILED] {account_name}: {error}')
-		return False, before, _attach_error(after, error)
+		failure_info = dict(after) if isinstance(after, dict) else {}
+		if checkin_submitted:
+			failure_info['check_in_submitted'] = True
+		if checkin_submission_uncertain:
+			failure_info['check_in_submission_uncertain'] = True
+		if checked_in_today:
+			failure_info['checked_in_today'] = True
+		return False, before, _attach_error(failure_info or None, error)
