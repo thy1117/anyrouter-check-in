@@ -103,6 +103,11 @@ def test_nianhuacloud_provider_and_workflow_slot_configured():
 	assert provider.turnstile_header == 'X-Turnstile-Token'
 	assert 'EXTRA_ACCOUNTS_168: ${{ secrets.EXTRA_ACCOUNTS_168 }}' in WORKFLOW.read_text(encoding='utf-8')
 	assert 'EXTRA_ACCOUNTS_169: ${{ secrets.EXTRA_ACCOUNTS_169 }}' in WORKFLOW.read_text(encoding='utf-8')
+	assert 'EXTRA_ACCOUNTS_170: ${{ secrets.EXTRA_ACCOUNTS_170 }}' in WORKFLOW.read_text(encoding='utf-8')
+	assert 'EXTRA_ACCOUNTS_171: ${{ secrets.EXTRA_ACCOUNTS_171 }}' in WORKFLOW.read_text(encoding='utf-8')
+	assert 'EXTRA_ACCOUNTS_172: ${{ secrets.EXTRA_ACCOUNTS_172 }}' in WORKFLOW.read_text(encoding='utf-8')
+	assert 'EXTRA_ACCOUNTS_173: ${{ secrets.EXTRA_ACCOUNTS_173 }}' in WORKFLOW.read_text(encoding='utf-8')
+	assert 'EXTRA_ACCOUNTS_174: ${{ secrets.EXTRA_ACCOUNTS_174 }}' in WORKFLOW.read_text(encoding='utf-8')
 
 
 async def test_october_rollback_dispatches_nianhuacloud_to_current_engine(monkeypatch):
