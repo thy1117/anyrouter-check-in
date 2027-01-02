@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""NianhuaAPI (https://api.nianhua.cloud) activity monitor and store auto-redeem."""
+"""NianhuaAPI (https://api.nianhua.cloud) check-in, red-packet claim, and store auto-redeem."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -24,7 +26,15 @@ QUOTA_PER_USD = 500_000.0
 MAX_STORE_ORDERS_PER_RUN = 5
 MAX_ORDER_QUANTITY = 100
 UPCOMING_RED_PACKET_WINDOW_SECONDS = 86_400
+TURNSTILE_ATTEMPTS = 3
+TURNSTILE_RETRY_DELAY_SECONDS = 8
+RED_PACKET_CLAIM_TIMEOUT_SECONDS = 45
 USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36'
+CHECKIN_BUTTON_NAMES = re.compile(r'Check in now|立即签到|今日签到|马上签到', re.I)
+RED_PACKET_BUTTON_NAMES = re.compile(
+	r'Grab Now|Open seal|Open red packet|立即抢|马上抢|开红包|领取红包',
+	re.I,
+)
 
 
 class NianhuaCloudError(ValueError):
@@ -138,6 +148,16 @@ def _max_points_per_usd() -> float | None:
 	except ValueError:
 		return None
 	return value if math.isfinite(value) and value > 0 else None
+
+
+def _parse_json_body(body: str, operation: str, status_code: int) -> dict[str, Any]:
+	try:
+		payload = json.loads(body)
+	except ValueError as exc:
+		raise NianhuaCloudError(f'NianhuaCloud {operation} returned invalid JSON (HTTP {status_code})') from exc
+	if not isinstance(payload, dict):
+		raise NianhuaCloudError(f'NianhuaCloud {operation} returned a non-object payload')
+	return payload
 
 
 def _parse_json(response: httpx.Response, operation: str) -> dict[str, Any]:
@@ -262,6 +282,20 @@ def _user_headers(
 	if idempotency_key:
 		headers['Idempotency-Key'] = idempotency_key
 	return headers
+
+
+def _in_page_headers(headers: dict[str, str]) -> dict[str, str]:
+	"""Drop browser-controlled headers before issuing fetch() from the official page."""
+	blocked = {
+		'user-agent',
+		'origin',
+		'referer',
+		'cookie',
+		'sec-fetch-site',
+		'sec-fetch-mode',
+		'sec-fetch-dest',
+	}
+	return {key: value for key, value in headers.items() if key.lower() not in blocked}
 
 
 async def _fetch_point_balance(
@@ -506,16 +540,419 @@ async def _monitor_activities(
 	return urgent_alerts, info_notes
 
 
+def _cookie_domain(domain: str) -> str:
+	host = urlparse(domain).hostname or 'api.nianhua.cloud'
+	return host
+
+
+async def _open_nianhua_browser(account_name: str, domain: str, session_cookie: str):
+	"""Launch the same CloakBrowser stack used by other Turnstile providers."""
+	from utils.browser import launch_login_context, load_browser_login_settings, prepare_browser_page
+
+	settings = load_browser_login_settings(account_name, 'nianhuacloud', persist_profile=True)
+	context = await launch_login_context(settings, use_proxy=False)
+	await context.add_cookies(
+		[
+			{
+				'name': 'session',
+				'value': session_cookie,
+				'domain': _cookie_domain(domain),
+				'path': '/',
+				'httpOnly': True,
+				'secure': True,
+				'sameSite': 'Lax',
+			}
+		]
+	)
+	page = await context.new_page()
+	await prepare_browser_page(page)
+	return context, page, settings
+
+
+async def _goto_nianhua_page(page, url: str, timeout_ms: int) -> None:
+	from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+	from utils.browser import wait_for_site_ready
+
+	for attempt in range(2):
+		try:
+			await page.goto(url, wait_until='domcontentloaded', timeout=timeout_ms)
+			break
+		except PlaywrightTimeoutError:
+			if attempt:
+				raise
+			print(f'[WARN] NianhuaCloud page navigation timed out; retrying once ({url})')
+	await wait_for_site_ready(page, timeout_ms)
+
+
+async def _humanize_pointer(page) -> None:
+	"""Move the pointer so the official red-packet page can record dwell/pointer events."""
+	try:
+		await page.mouse.move(240, 220)
+		await page.wait_for_timeout(280)
+		await page.mouse.move(520, 360, steps=12)
+		await page.wait_for_timeout(220)
+		await page.mouse.move(760, 480, steps=10)
+	except Exception:
+		await page.wait_for_timeout(800)
+
+
+async def _visible_turnstile_box(page) -> dict | None:
+	from utils.browser import turnstile_widget_box
+
+	return await turnstile_widget_box(page, set())
+
+
+async def _complete_visible_turnstile(page, timeout_ms: int) -> bool:
+	"""Wait for the official Turnstile widget, clicking only if a checkbox is required.
+
+	A premature click while the widget is still auto-verifying can escalate into an
+	image challenge. Managed challenges are therefore given time to finish first.
+	"""
+	from utils.browser import click_turnstile_checkbox
+
+	deadline = time.monotonic() + timeout_ms / 1000
+	appear_deadline = min(deadline, time.monotonic() + 8)
+	box = None
+	while time.monotonic() < appear_deadline:
+		box = await _visible_turnstile_box(page)
+		if box is not None:
+			break
+		await asyncio.sleep(0.4)
+	if box is None:
+		return True
+
+	auto_deadline = min(deadline, time.monotonic() + 12)
+	clicked = False
+	while time.monotonic() < auto_deadline:
+		box = await _visible_turnstile_box(page)
+		if box is None:
+			return True
+		await asyncio.sleep(0.8)
+
+	box = await _visible_turnstile_box(page)
+	if box is None:
+		return True
+	if box.get('height', 0) > 120:
+		# Image-grid challenges are outside the existing checkbox solver.
+		return False
+	await click_turnstile_checkbox(page, box)
+	clicked = True
+	while time.monotonic() < deadline:
+		box = await _visible_turnstile_box(page)
+		if box is None:
+			return True
+		if box.get('height', 0) > 120:
+			return False
+		await asyncio.sleep(0.8)
+	return clicked
+
+
+async def _mint_checkin_turnstile_token(
+	page,
+	*,
+	account_name: str,
+	site_key: str,
+) -> tuple[str | None, str | None]:
+	from utils.browser import reset_turnstile_in_page, solve_turnstile_in_page
+
+	last_error = 'Turnstile token was not obtained'
+	for attempt in range(1, TURNSTILE_ATTEMPTS + 1):
+		if attempt > 1:
+			await asyncio.sleep(TURNSTILE_RETRY_DELAY_SECONDS)
+			try:
+				await page.reload(wait_until='domcontentloaded')
+			except Exception as exc:
+				print(f'[WARN] {account_name}: Page reload before Turnstile retry failed: {str(exc)[:80]}')
+		token, turnstile_error = await solve_turnstile_in_page(page, site_key, action='checkin')
+		if token:
+			print(f'[NETWORK] {account_name}: Turnstile token minted for check-in')
+			await reset_turnstile_in_page(page)
+			return token, None
+		last_error = turnstile_error or last_error
+		print(f'[WARN] {account_name}: {last_error} (attempt {attempt}/{TURNSTILE_ATTEMPTS})')
+		await reset_turnstile_in_page(page)
+	return None, last_error
+
+
+async def _submit_checkin_in_page(
+	page,
+	*,
+	domain: str,
+	api_user: str,
+	api_user_key: str,
+	policy_revision: str,
+	turnstile_token: str | None,
+) -> tuple[int, dict[str, Any]]:
+	from utils.browser import request_in_page
+
+	headers = _user_headers(
+		domain,
+		api_user,
+		api_user_key=api_user_key,
+		referer_path='/activities',
+		is_post=True,
+		idempotency_key=f'checkin-{uuid.uuid4()}',
+	)
+	if turnstile_token:
+		headers['X-Turnstile-Token'] = turnstile_token
+	status, body = await request_in_page(
+		page,
+		'/api/user/checkin',
+		method='POST',
+		headers=_in_page_headers(headers),
+		json_body={'action': 'daily', 'target_date': '', 'policy_revision': policy_revision},
+	)
+	return status, _parse_json_body(body, 'check-in submit', status)
+
+
+async def _read_checkin_status_in_page(
+	page, month: str, domain: str, api_user: str, api_user_key: str
+) -> dict[str, Any]:
+	from utils.browser import request_in_page
+
+	headers = _in_page_headers(_user_headers(domain, api_user, api_user_key=api_user_key))
+	status, body = await request_in_page(page, f'/api/user/checkin?month={month}', headers=headers)
+	payload = _parse_json_body(body, 'check-in status', status)
+	data = payload.get('data')
+	if status != 200 or payload.get('success') is not True or not isinstance(data, dict):
+		raise NianhuaCloudError('NianhuaCloud check-in status confirm failed')
+	return data
+
+
+async def _click_named_button(page, pattern: re.Pattern[str], timeout_ms: int = 15_000) -> bool:
+	locator = page.get_by_role('button', name=pattern)
+	deadline = time.monotonic() + timeout_ms / 1000
+	while time.monotonic() < deadline:
+		try:
+			if await locator.count() > 0:
+				await locator.first.click(timeout=8_000)
+				return True
+		except Exception:
+			pass
+		text_locator = page.get_by_text(pattern)
+		try:
+			if await text_locator.count() > 0:
+				await text_locator.first.click(timeout=8_000)
+				return True
+		except Exception:
+			pass
+		await asyncio.sleep(0.5)
+	return False
+
+
+async def _claim_round_on_page(page, title: str) -> None:
+	await _humanize_pointer(page)
+	await page.wait_for_timeout(1_600)
+	clicked = await _click_named_button(page, RED_PACKET_BUTTON_NAMES)
+	if not clicked and title:
+		clicked = await _click_named_button(page, re.compile(re.escape(title)))
+	if not clicked:
+		# Fallback: the gold circular claim control used by the official page.
+		gold = page.locator('button.rounded-full').first
+		try:
+			await gold.click(timeout=8_000)
+			clicked = True
+		except Exception:
+			clicked = False
+	if not clicked:
+		raise NianhuaCloudError('NianhuaCloud red-packet claim button was not found')
+	await _complete_visible_turnstile(page, 25_000)
+
+
+async def _fetch_red_packet_rounds_in_page(page, domain: str, api_user: str, api_user_key: str) -> list[dict[str, Any]]:
+	from utils.browser import request_in_page
+
+	headers = _in_page_headers(_user_headers(domain, api_user, api_user_key=api_user_key, referer_path='/red-packet'))
+	status, body = await request_in_page(page, '/api/activities/red-packets/active', headers=headers)
+	payload = _parse_json_body(body, 'red packets', status)
+	data = payload.get('data')
+	if status != 200 or payload.get('success') is not True or not isinstance(data, dict):
+		raise NianhuaCloudError('NianhuaCloud red packets confirm failed')
+	rounds: list[dict[str, Any]] = []
+	raw_campaigns = data.get('campaigns')
+	campaigns = raw_campaigns if isinstance(raw_campaigns, list) else []
+	for campaign in campaigns:
+		if not isinstance(campaign, dict):
+			continue
+		raw_rounds = campaign.get('rounds')
+		for rd in raw_rounds if isinstance(raw_rounds, list) else []:
+			if isinstance(rd, dict):
+				rounds.append(rd)
+	return rounds
+
+
+def _open_unclaimed_rounds(rounds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+	claimable: list[dict[str, Any]] = []
+	for rd in rounds:
+		status = str(rd.get('status') or '').strip().lower()
+		remaining = _parse_nonneg_int(rd.get('remaining_count')) or 0
+		if status == 'open' and remaining > 0 and rd.get('my_claim') is None:
+			claimable.append(rd)
+	return claimable
+
+
+async def run_nianhua_browser_actions(
+	*,
+	account_name: str,
+	domain: str,
+	session_cookie: str,
+	api_user: str,
+	api_user_key: str,
+	site_key: str,
+	policy_revision: str,
+	month: str,
+	need_checkin: bool,
+	need_red_packet: bool,
+) -> dict[str, Any]:
+	"""Complete Turnstile-gated check-in and red-packet claim in CloakBrowser.
+
+	This reuses the same browser Turnstile solver as the other accounts in this
+	script. Check-in mints a token with action ``checkin`` and submits the official
+	``X-Turnstile-Token`` header. Red packets are claimed through the official page
+	so the site can attach its own environment proof and ``red_packet_claim`` token.
+	"""
+	result: dict[str, Any] = {
+		'checked_in_today': False,
+		'check_in_submitted': False,
+		'point_balance': None,
+		'claimed_titles': [],
+		'checkin_error': None,
+		'red_packet_error': None,
+	}
+	context = None
+	try:
+		context, page, settings = await _open_nianhua_browser(account_name, domain, session_cookie)
+		if need_checkin:
+			print(f'[PROCESSING] {account_name}: Starting browser for NianhuaCloud check-in...')
+			await _goto_nianhua_page(page, f'{domain}/activities', settings.wait_timeout_ms)
+			# Prefer the official check-in card: the site widget already uses action=checkin,
+			# which is the same Turnstile path that succeeded for the red-packet claim.
+			stats: dict[str, Any] = {}
+			for attempt in range(1, TURNSTILE_ATTEMPTS + 1):
+				if attempt > 1:
+					await asyncio.sleep(TURNSTILE_RETRY_DELAY_SECONDS)
+					await _goto_nianhua_page(page, f'{domain}/activities', settings.wait_timeout_ms)
+				clicked = await _click_named_button(page, CHECKIN_BUTTON_NAMES)
+				if clicked:
+					print(
+						f'[INFO] {account_name}: Clicked official check-in button (attempt {attempt}/{TURNSTILE_ATTEMPTS})'
+					)
+					solved = await _complete_visible_turnstile(page, 35_000)
+					if not solved:
+						print(f'[WARN] {account_name}: Official Turnstile challenge did not complete')
+				else:
+					print(f'[WARN] {account_name}: Official check-in button was not found')
+
+				deadline = time.monotonic() + 20
+				while True:
+					confirm = await _read_checkin_status_in_page(page, month, domain, api_user, api_user_key)
+					raw_stats = confirm.get('stats')
+					stats = raw_stats if isinstance(raw_stats, dict) else {}
+					result['checked_in_today'] = stats.get('checked_in_today') is True
+					parsed_points = _parse_nonneg_int(stats.get('point_balance'))
+					if parsed_points is not None:
+						result['point_balance'] = parsed_points
+					if result['checked_in_today'] or time.monotonic() >= deadline:
+						break
+					await asyncio.sleep(1.5)
+				if result['checked_in_today']:
+					break
+				print(
+					f'[WARN] {account_name}: Official check-in not confirmed (attempt {attempt}/{TURNSTILE_ATTEMPTS})'
+				)
+
+			if not result['checked_in_today'] and site_key:
+				token, token_error = await _mint_checkin_turnstile_token(
+					page, account_name=account_name, site_key=site_key
+				)
+				if token:
+					status, payload = await _submit_checkin_in_page(
+						page,
+						domain=domain,
+						api_user=api_user,
+						api_user_key=api_user_key,
+						policy_revision=policy_revision,
+						turnstile_token=token,
+					)
+					if status not in (200, 201) or payload.get('success') is not True:
+						code = str(payload.get('code') or payload.get('message') or status)
+						result['checkin_error'] = f'签到提交失败（{code}）'
+					else:
+						result['check_in_submitted'] = True
+					confirm = await _read_checkin_status_in_page(page, month, domain, api_user, api_user_key)
+					raw_stats = confirm.get('stats')
+					stats = raw_stats if isinstance(raw_stats, dict) else {}
+					result['checked_in_today'] = stats.get('checked_in_today') is True
+					parsed_points = _parse_nonneg_int(stats.get('point_balance'))
+					if parsed_points is not None:
+						result['point_balance'] = parsed_points
+				else:
+					result['checkin_error'] = token_error or 'Turnstile token was not obtained'
+
+			if result['checked_in_today']:
+				result['checkin_error'] = None
+				result['check_in_submitted'] = True
+				print(
+					f'[SUCCESS] {account_name}: Daily check-in submitted and confirmed '
+					f'(points={result["point_balance"]})'
+				)
+			elif not result['checkin_error']:
+				result['checkin_error'] = '今日签到未确认'
+
+		if need_red_packet:
+			print(f'[PROCESSING] {account_name}: Starting browser for NianhuaCloud red-packet claim...')
+			await _goto_nianhua_page(page, f'{domain}/red-packet', settings.wait_timeout_ms)
+			rounds = await _fetch_red_packet_rounds_in_page(page, domain, api_user, api_user_key)
+			for rd in _open_unclaimed_rounds(rounds):
+				title = str(rd.get('title') or '红包').strip()
+				try:
+					await _claim_round_on_page(page, title)
+				except Exception as exc:
+					result['red_packet_error'] = f'红包领取未完成（{title}: {str(exc)[:80]}）'
+					print(f'[WARN] {account_name}: {result["red_packet_error"]}')
+					continue
+				deadline = time.monotonic() + RED_PACKET_CLAIM_TIMEOUT_SECONDS
+				claimed = False
+				while time.monotonic() < deadline:
+					confirm_rounds = await _fetch_red_packet_rounds_in_page(page, domain, api_user, api_user_key)
+					matched = next((item for item in confirm_rounds if str(item.get('id')) == str(rd.get('id'))), None)
+					if matched is not None and matched.get('my_claim') is not None:
+						claimed = True
+						raw_claim = matched.get('my_claim')
+						claim = raw_claim if isinstance(raw_claim, dict) else {}
+						amount = str(claim.get('amount_yuan') or '').strip()
+						suffix = f' ¥{amount}' if amount else ''
+						result['claimed_titles'].append(f'{title}{suffix}')
+						print(f'[SUCCESS] {account_name}: Red packet claimed 「{title}」{suffix}')
+						break
+					await asyncio.sleep(1.5)
+				if not claimed and not result['red_packet_error']:
+					result['red_packet_error'] = f'红包领取未确认（{title}）'
+		return result
+	except Exception as exc:
+		error = f'NianhuaCloud browser verification failed: {type(exc).__name__}: {str(exc)[:80]}'
+		print(f'[FAILED] {account_name}: {error}')
+		if need_checkin and not result['checked_in_today'] and not result['checkin_error']:
+			result['checkin_error'] = error
+		if need_red_packet and not result['claimed_titles'] and not result['red_packet_error']:
+			result['red_packet_error'] = error
+		return result
+	finally:
+		if context is not None:
+			await context.close()
+
+
 async def run_nianhuacloud_check_in(
 	account: AccountConfig,
 	account_name: str,
 	provider_config: ProviderConfig,
 ) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
-	"""Run NianhuaCloud daily monitor (Option A) and points auto-redeem (Option B).
+	"""Run NianhuaCloud daily check-in, red-packet claim, monitor, and store auto-redeem.
 
-	Never solves or bypasses Cloudflare Turnstile or anti-bot challenges: when
-	Turnstile is enabled and today's check-in is not yet completed, the run reports
-	an explicit reminder instead of submitting a challenge-gated request.
+	When Turnstile is enabled, reuse the same CloakBrowser solver as the other
+	accounts in this script. Check-in submits the official ``X-Turnstile-Token``
+	header; red packets are claimed on the official page.
 	"""
 	domain = provider_config.domain.rstrip('/')
 	api_user_key = provider_config.api_user_key or 'X-Nianhua-User'
@@ -592,6 +1029,7 @@ async def run_nianhuacloud_check_in(
 			status_resp = await client.get('/api/status')
 			site_status = _require_ok_data(status_resp, 'site status')
 			turnstile_required = site_status.get('turnstile_check') is not False
+			turnstile_site_key = str(site_status.get('turnstile_site_key') or '').strip()
 
 			# 3. Read daily check-in status and points balance.
 			month = _current_month()
@@ -610,10 +1048,35 @@ async def run_nianhuacloud_check_in(
 				point_balance = await _fetch_point_balance(client, domain, api_user, api_user_key, 0)
 			checkin_submitted = False
 
+			browser_result: dict[str, Any] | None = None
+			need_browser_checkin = (
+				not checked_in_today and turnstile_required and session_valid and checkin_data.get('enabled') is True
+			)
+			policy_revision = str(checkin_data.get('policy_revision') or '').strip()
+			need_red_packet = False
+			if session_valid:
+				try:
+					peek_resp = await client.get(
+						'/api/activities/red-packets/active',
+						headers=_user_headers(domain, api_user, api_user_key=api_user_key, referer_path='/red-packet'),
+					)
+					peek_data = _require_ok_data(peek_resp, 'red packets')
+					peek_rounds: list[dict[str, Any]] = []
+					raw_campaigns = peek_data.get('campaigns')
+					for campaign in raw_campaigns if isinstance(raw_campaigns, list) else []:
+						if not isinstance(campaign, dict):
+							continue
+						raw_rounds = campaign.get('rounds')
+						for rd in raw_rounds if isinstance(raw_rounds, list) else []:
+							if isinstance(rd, dict):
+								peek_rounds.append(rd)
+					need_red_packet = bool(_open_unclaimed_rounds(peek_rounds))
+				except (httpx.HTTPError, NianhuaCloudError) as exc:
+					print(f'[WARN] {account_name}: Red-packet peek unavailable: {exc}')
+
 			if checked_in_today:
 				print(f'[SUCCESS] {account_name}: Today check-in confirmed (points={point_balance})')
 			elif not turnstile_required and session_valid and checkin_data.get('enabled') is True:
-				policy_revision = str(checkin_data.get('policy_revision') or '').strip()
 				if policy_revision and policy_revision != '0':
 					checkin_submitted = True
 					post_headers = _user_headers(
@@ -645,11 +1108,43 @@ async def run_nianhuacloud_check_in(
 						print(
 							f'[SUCCESS] {account_name}: Daily check-in submitted and confirmed (points={point_balance})'
 						)
-			else:
+			elif not need_browser_checkin:
 				print(
 					f'[INFO] {account_name}: Not checked in today; Turnstile is active '
 					f'(turnstile_check={turnstile_required}); skipping automated submission'
 				)
+
+			if (
+				session_cookie
+				and session_valid
+				and ((need_browser_checkin and policy_revision and policy_revision != '0') or need_red_packet)
+			):
+				browser_result = await run_nianhua_browser_actions(
+					account_name=account_name,
+					domain=domain,
+					session_cookie=session_cookie,
+					api_user=api_user,
+					api_user_key=api_user_key,
+					site_key=turnstile_site_key,
+					policy_revision=policy_revision,
+					month=month,
+					need_checkin=need_browser_checkin and bool(policy_revision and policy_revision != '0'),
+					need_red_packet=need_red_packet,
+				)
+				if need_browser_checkin:
+					checkin_submitted = bool(browser_result.get('check_in_submitted'))
+					checked_in_today = browser_result.get('checked_in_today') is True
+					updated_pts = _parse_nonneg_int(browser_result.get('point_balance'))
+					if updated_pts is not None:
+						point_balance = updated_pts
+					if not checked_in_today:
+						print(
+							f'[INFO] {account_name}: Browser check-in did not confirm '
+							f'({browser_result.get("checkin_error") or "unknown"})'
+						)
+				claimed_titles = browser_result.get('claimed_titles') or []
+				if claimed_titles:
+					print(f'[SUCCESS] {account_name}: Claimed red packet(s): {", ".join(claimed_titles)}')
 
 			# 4. Option B: Check store products and auto-redeem points -> API wallet quota.
 			store_resp = await client.get(
@@ -698,6 +1193,9 @@ async def run_nianhuacloud_check_in(
 
 			# 6. Build concise status summary notes and re-read final balance.
 			note_parts: list[str] = []
+			claimed_titles = (browser_result or {}).get('claimed_titles') or []
+			if claimed_titles:
+				note_parts.append('已领红包 ' + '、'.join(str(title) for title in claimed_titles))
 			if redeemed_orders:
 				redeem_text = '、'.join(
 					f'{order.quantity}×{order.name}(-{order.points_spent}分)' for order in redeemed_orders
@@ -741,14 +1239,20 @@ async def run_nianhuacloud_check_in(
 			if session_expired:
 				issues.append('Session Cookie 已过期，请更新 Cookie')
 			if not checked_in_today:
-				if turnstile_required:
-					issues.append(f'今日未签到（需手动过 Turnstile：{domain}/activities）')
+				browser_checkin_error = str((browser_result or {}).get('checkin_error') or '').strip()
+				if browser_checkin_error:
+					issues.append(f'今日未签到（{browser_checkin_error}）')
+				elif turnstile_required:
+					issues.append(f'今日未签到（Turnstile 未完成：{domain}/activities）')
 				elif not session_valid:
 					issues.append(f'今日未签到（仅只读模式，需配置有效 Session Cookie：{domain}/activities）')
 				else:
 					issues.append('今日签到未确认')
 			if redeem_error:
 				issues.append(redeem_error)
+			red_packet_error = str((browser_result or {}).get('red_packet_error') or '').strip()
+			if red_packet_error:
+				issues.append(red_packet_error)
 			issues.extend(urgent_alerts)
 
 			summary_log = {

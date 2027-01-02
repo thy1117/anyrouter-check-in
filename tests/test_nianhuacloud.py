@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 
 import checkin
 import checkin_october as rollback
@@ -20,6 +21,23 @@ WORKFLOW = ROOT / '.github' / 'workflows' / 'checkin.yml'
 
 def _provider():
 	return AppConfig.load_from_env().providers['nianhuacloud']
+
+
+@pytest.fixture(autouse=True)
+def _stub_nianhua_browser(monkeypatch):
+	monkeypatch.setattr(
+		'utils.nianhuacloud.run_nianhua_browser_actions',
+		AsyncMock(
+			return_value={
+				'checked_in_today': False,
+				'check_in_submitted': False,
+				'point_balance': None,
+				'claimed_titles': [],
+				'checkin_error': 'browser stub',
+				'red_packet_error': 'browser stub',
+			}
+		),
+	)
 
 
 def _make_client_factory(handler):
@@ -75,6 +93,8 @@ def test_nianhuacloud_provider_and_workflow_slot_configured():
 	assert provider.domain == 'https://api.nianhua.cloud'
 	assert provider.api_user_key == 'X-Nianhua-User'
 	assert provider.use_proxy is False
+	assert provider.checkin_turnstile is True
+	assert provider.turnstile_header == 'X-Turnstile-Token'
 	assert 'EXTRA_ACCOUNTS_168: ${{ secrets.EXTRA_ACCOUNTS_168 }}' in WORKFLOW.read_text(encoding='utf-8')
 	assert 'EXTRA_ACCOUNTS_169: ${{ secrets.EXTRA_ACCOUNTS_169 }}' in WORKFLOW.read_text(encoding='utf-8')
 
@@ -366,7 +386,7 @@ async def test_turnstile_unchecked_reminds_without_submitting_checkin_but_still_
 	assert ('POST', '/api/user/checkin') not in methods
 	assert ('POST', '/api/store/orders') in methods
 	assert after is not None and after['quota'] == 2.06
-	assert '今日未签到（需手动过 Turnstile' in after['check_in_error']
+	assert '今日未签到（browser stub）' in after['check_in_error']
 	assert '已兑换 1×1 美元余额(-120分)' in after['check_in_error']
 	assert '2027春节快乐' in after['extra_note']
 
@@ -566,3 +586,99 @@ async def test_turnstile_disabled_allows_direct_checkin_submission(monkeypatch):
 
 	assert success is True
 	assert after is not None and after['check_in_submitted'] is True and after['checked_in_today'] is True
+
+
+async def test_turnstile_enabled_uses_browser_token_and_claims_red_packet(monkeypatch):
+	state = {'checked': False, 'points': 22, 'claimed': False, 'quota': 2_000_000}
+
+	def handler(request: httpx.Request) -> httpx.Response:
+		if request.url.path == '/api/user/self':
+			return httpx.Response(
+				200, json={'success': True, 'data': {'id': 13521, 'quota': state['quota'], 'used_quota': 0}}
+			)
+		if request.url.path == '/api/status':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'checkin_enabled': True,
+						'turnstile_check': True,
+						'turnstile_site_key': '0x4AAAAAAERGudfmZBM9tWXZ',
+					},
+				},
+			)
+		if request.url.path == '/api/user/checkin':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'enabled': True,
+						'policy_revision': '1',
+						'stats': {'checked_in_today': state['checked'], 'point_balance': state['points']},
+					},
+				},
+			)
+		if request.url.path == '/api/store/products':
+			return httpx.Response(200, json={'success': True, 'data': {'products': []}})
+		if request.url.path == '/api/activities/red-packets/active':
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {
+						'server_time': 1798878500,
+						'campaigns': [
+							{
+								'id': 1,
+								'title': '新年红包',
+								'rounds': [
+									{
+										'id': 1,
+										'title': '2027元旦快乐',
+										'status': 'open',
+										'remaining_count': 12,
+										'total_count': 100,
+										'my_claim': {'amount_yuan': '1.88'} if state['claimed'] else None,
+									}
+								],
+							}
+						],
+					},
+				},
+			)
+		if request.url.path == '/api/lottery/campaigns':
+			return httpx.Response(200, json={'success': True, 'data': {'items': []}})
+		raise AssertionError(f'Unexpected request: {request.method} {request.url}')
+
+	async def fake_browser(**kwargs):
+		assert kwargs['need_checkin'] is True
+		assert kwargs['need_red_packet'] is True
+		assert kwargs['site_key'] == '0x4AAAAAAERGudfmZBM9tWXZ'
+		state['checked'] = True
+		state['points'] = 32
+		state['claimed'] = True
+		state['quota'] = 2_940_000
+		return {
+			'checked_in_today': True,
+			'check_in_submitted': True,
+			'point_balance': 32,
+			'claimed_titles': ['2027元旦快乐 ¥1.88'],
+			'checkin_error': None,
+			'red_packet_error': None,
+		}
+
+	monkeypatch.setattr('utils.nianhuacloud.httpx.AsyncClient', _make_client_factory(handler))
+	monkeypatch.setattr('utils.nianhuacloud.run_nianhua_browser_actions', fake_browser)
+	account = AccountConfig(
+		cookies={'session': 'test-session'}, api_user='13521', provider='nianhuacloud', name='NianhuaCloud-thy1118'
+	)
+	success, before, after = await run_nianhuacloud_check_in(account, 'NianhuaCloud-thy1118', _provider())
+
+	assert success is True
+	assert before == {'success': True, 'quota': 4.0, 'used_quota': 0.0}
+	assert after is not None and after['quota'] == 5.88
+	assert after['checked_in_today'] is True and after['check_in_submitted'] is True
+	assert '已领红包 2027元旦快乐 ¥1.88' in after['extra_note']
+	assert '积分 32' in after['extra_note']

@@ -656,6 +656,10 @@ class AppConfig:
 				auth_refresh_path=None,
 				api_user_key='X-Nianhua-User',
 				use_proxy=False,
+				persist_profile=True,
+				checkin_turnstile=True,
+				turnstile_site_key='0x4AAAAAAERGudfmZBM9tWXZ',
+				turnstile_header='X-Turnstile-Token',
 			),
 		}
 

@@ -345,7 +345,7 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 ```
 
 每次执行时：
-- **状态与活动监控**：读取 `/api/user/self`（余额）、`/api/user/checkin`（今日签到与积分余额）、`/api/activities/red-packets/active`（开放中/24 小时内即将开放的新年红包）及 `/api/lottery/campaigns`（仅提醒免费活动，不消耗积分抽奖）。站点开启 Cloudflare Turnstile 时不绕过人机验证，未签到时在通知中提醒前往 `https://api.nianhua.cloud/activities` 手动签到；若站点未来关闭 Turnstile 则自动提交一次签到。
+- **签到、红包与活动监控**：读取 `/api/user/self`（余额）、`/api/user/checkin`（今日签到与积分余额）、`/api/activities/red-packets/active`（开放中/24 小时内即将开放的新年红包）及 `/api/lottery/campaigns`（仅提醒免费活动，不消耗积分抽奖）。站点开启 Cloudflare Turnstile 时，复用脚本里其他账号同一套 CloakBrowser 验证流程：签到页铸造 `action=checkin` 的 Turnstile token 后提交 `X-Turnstile-Token`；开放中且未领取的新年红包则在官网红包页完成领取。若站点未来关闭 Turnstile 则直接提交一次签到。
 - **奖励商城积分自动兑换 API 额度**：读取 `/api/store/products`，按「每 1 美元所需积分最少」排序（优先高性价比限时特价，如 47 积分换 `$0.50`，其次常规 120 积分换 `$1.00`），通过 `/api/store/products/{id}/preview` 校验实时价格与库存后调用 `POST /api/store/orders` 自动兑换（可选环境变量 `NIANHUACLOUD_MAX_POINTS_PER_USD` 限制最高兑换单价）。
 
 ### Aotera
