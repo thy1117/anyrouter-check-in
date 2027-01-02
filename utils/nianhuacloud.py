@@ -1,0 +1,770 @@
+#!/usr/bin/env python3
+"""NianhuaAPI (https://api.nianhua.cloud) activity monitor and store auto-redeem."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import httpx
+
+from utils.config import AccountConfig, ProviderConfig
+from utils.xiaobai_token_state import mask_tokens
+
+DEFAULT_TIMEZONE = 'Asia/Shanghai'
+QUOTA_PER_USD = 500_000.0
+MAX_STORE_ORDERS_PER_RUN = 5
+MAX_ORDER_QUANTITY = 100
+UPCOMING_RED_PACKET_WINDOW_SECONDS = 86_400
+USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36'
+
+
+class NianhuaCloudError(ValueError):
+	"""Explicit NianhuaCloud protocol or validation error."""
+
+
+@dataclass(frozen=True)
+class StoreProduct:
+	"""Eligible points-to-wallet product in the NianhuaCloud store."""
+
+	product_id: str
+	sku: str
+	name: str
+	price_points: int
+	reward_quota: int
+	limited_time: bool
+	remaining_limit: int | None  # None means unlimited
+
+	@property
+	def reward_usd(self) -> float:
+		return self.reward_quota / QUOTA_PER_USD
+
+	@property
+	def points_per_usd(self) -> float:
+		return self.price_points / self.reward_usd
+
+
+@dataclass(frozen=True)
+class RedeemedOrder:
+	"""Summary of a completed store redemption order."""
+
+	product_id: str
+	name: str
+	quantity: int
+	points_spent: int
+	reward_usd: float
+
+
+def _tz() -> ZoneInfo:
+	tz_name = os.getenv('CHECKIN_TIMEZONE', DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+	try:
+		return ZoneInfo(tz_name)
+	except ZoneInfoNotFoundError:
+		return ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def _current_month(now: datetime | None = None) -> str:
+	tz = _tz()
+	current = (
+		datetime.now(tz) if now is None else (now.replace(tzinfo=tz) if now.tzinfo is None else now.astimezone(tz))
+	)
+	return current.strftime('%Y-%m')
+
+
+def _format_local_time(timestamp: int) -> str:
+	return datetime.fromtimestamp(timestamp, _tz()).strftime('%m-%d %H:%M')
+
+
+def _parse_cookies(cookies_data: dict | str | None) -> dict[str, str]:
+	if isinstance(cookies_data, dict):
+		return {str(k): str(v) for k, v in cookies_data.items() if k and v is not None}
+	if isinstance(cookies_data, str):
+		parsed: dict[str, str] = {}
+		for part in cookies_data.split(';'):
+			if '=' not in part:
+				continue
+			key, value = part.split('=', 1)
+			key = key.strip()
+			if key:
+				parsed[key] = value.strip()
+		return parsed
+	return {}
+
+
+def _parse_nonneg_int(value: Any) -> int | None:
+	if isinstance(value, bool) or value is None:
+		return None
+	if isinstance(value, int):
+		return value if value >= 0 else None
+	if isinstance(value, str) and re.fullmatch(r'\d+', value.strip()):
+		return int(value.strip())
+	return None
+
+
+def _parse_positive_int(value: Any) -> int | None:
+	parsed = _parse_nonneg_int(value)
+	return parsed if parsed is not None and parsed > 0 else None
+
+
+def _parse_quota_pair(profile: dict[str, Any]) -> tuple[float, float]:
+	raw_quota = profile.get('quota')
+	raw_used = profile.get('used_quota')
+	if (
+		isinstance(raw_quota, bool)
+		or isinstance(raw_used, bool)
+		or not isinstance(raw_quota, (int, float))
+		or not isinstance(raw_used, (int, float))
+		or not math.isfinite(raw_quota)
+		or not math.isfinite(raw_used)
+	):
+		raise NianhuaCloudError('NianhuaCloud profile balance is missing or invalid')
+	return round(raw_quota / QUOTA_PER_USD, 4), round(raw_used / QUOTA_PER_USD, 4)
+
+
+def _max_points_per_usd() -> float | None:
+	raw = os.getenv('NIANHUACLOUD_MAX_POINTS_PER_USD', '').strip()
+	if not raw:
+		return None
+	try:
+		value = float(raw)
+	except ValueError:
+		return None
+	return value if math.isfinite(value) and value > 0 else None
+
+
+def _parse_json(response: httpx.Response, operation: str) -> dict[str, Any]:
+	try:
+		payload = response.json()
+	except ValueError as exc:
+		raise NianhuaCloudError(
+			f'NianhuaCloud {operation} returned invalid JSON (HTTP {response.status_code})'
+		) from exc
+	if not isinstance(payload, dict):
+		raise NianhuaCloudError(f'NianhuaCloud {operation} returned a non-object payload')
+	return payload
+
+
+def _require_ok_data(response: httpx.Response, operation: str) -> dict[str, Any]:
+	payload = _parse_json(response, operation)
+	data = payload.get('data')
+	if response.status_code != 200 or payload.get('success') is not True or not isinstance(data, dict):
+		code = str(payload.get('code') or '').strip()
+		message = str(payload.get('message') or '').strip()
+		detail = code or message or f'HTTP {response.status_code}'
+		raise NianhuaCloudError(f'NianhuaCloud {operation} failed ({detail})')
+	return data
+
+
+def _attach_error(info: dict[str, Any] | None, error: str | None) -> dict[str, Any] | None:
+	if not error:
+		return info
+	result = dict(info) if info else {'success': False}
+	result['check_in_error'] = error
+	return result
+
+
+def _parse_eligible_wallet_products(
+	products: Any,
+	*,
+	now_ts: int,
+	max_points_per_usd: float | None = None,
+) -> list[StoreProduct]:
+	if not isinstance(products, list):
+		return []
+	eligible: list[StoreProduct] = []
+	for item in products:
+		if not isinstance(item, dict):
+			continue
+		if item.get('payment_asset') != 'points' or item.get('reward_type') != 'wallet':
+			continue
+		if item.get('sold_out') is True:
+			continue
+		status = str(item.get('status') or '').strip().lower()
+		if status not in ('active', 'scheduled'):
+			continue
+		window_end = _parse_nonneg_int(item.get('window_end'))
+		if window_end is not None and window_end > 0 and window_end <= now_ts:
+			continue
+		product_id = str(item.get('id') or '').strip()
+		price = _parse_positive_int(item.get('price_amount'))
+		reward_quota = _parse_positive_int(item.get('reward_amount'))
+		if not product_id or price is None or reward_quota is None:
+			continue
+
+		limits: list[int] = []
+		per_user_limit = _parse_nonneg_int(item.get('per_user_limit')) or 0
+		if per_user_limit > 0:
+			purchased = _parse_nonneg_int(item.get('purchased')) or 0
+			rem = max(0, per_user_limit - purchased)
+			if rem == 0:
+				continue
+			limits.append(rem)
+		window_limit = _parse_nonneg_int(item.get('per_user_limit_per_window')) or 0
+		if window_limit > 0:
+			purchased_win = _parse_nonneg_int(item.get('purchased_in_window')) or 0
+			rem_win = max(0, window_limit - purchased_win)
+			if rem_win == 0:
+				continue
+			limits.append(rem_win)
+
+		product = StoreProduct(
+			product_id=product_id,
+			sku=str(item.get('sku') or '').strip(),
+			name=str(item.get('name') or f'#{product_id}').strip(),
+			price_points=price,
+			reward_quota=reward_quota,
+			limited_time=bool(item.get('limited_time')),
+			remaining_limit=min(limits) if limits else None,
+		)
+		if max_points_per_usd is not None and product.points_per_usd > max_points_per_usd:
+			continue
+		eligible.append(product)
+
+	# Prefer lowest points per $1 quota, then limited-time flash deals, then lower price.
+	eligible.sort(key=lambda p: (round(p.points_per_usd, 6), 0 if p.limited_time else 1, p.price_points, p.product_id))
+	return eligible
+
+
+def _user_headers(
+	domain: str,
+	api_user: str,
+	*,
+	api_user_key: str,
+	referer_path: str = '/activities',
+	is_post: bool = False,
+	idempotency_key: str | None = None,
+) -> dict[str, str]:
+	headers = {
+		'Accept': 'application/json',
+		'User-Agent': USER_AGENT,
+		'Referer': f'{domain}{referer_path}',
+	}
+	if api_user and api_user_key:
+		headers[api_user_key] = api_user
+	if is_post:
+		headers.update(
+			{
+				'Content-Type': 'application/json',
+				'Origin': domain,
+				'Sec-Fetch-Site': 'same-origin',
+				'Sec-Fetch-Mode': 'cors',
+				'Sec-Fetch-Dest': 'empty',
+			}
+		)
+	if idempotency_key:
+		headers['Idempotency-Key'] = idempotency_key
+	return headers
+
+
+async def _fetch_point_balance(
+	client: httpx.AsyncClient,
+	domain: str,
+	api_user: str,
+	api_user_key: str,
+	fallback: int,
+) -> int:
+	try:
+		resp = await client.get(
+			'/api/user/points/ledger',
+			params={'limit': '1'},
+			headers=_user_headers(domain, api_user, api_user_key=api_user_key),
+		)
+		data = _require_ok_data(resp, 'points ledger')
+		parsed = _parse_nonneg_int(data.get('balance'))
+		return parsed if parsed is not None else fallback
+	except (httpx.HTTPError, NianhuaCloudError):
+		return fallback
+
+
+async def _auto_redeem_store_products(
+	client: httpx.AsyncClient,
+	*,
+	account_name: str,
+	domain: str,
+	api_user: str,
+	api_user_key: str,
+	point_balance: int,
+	eligible_products: list[StoreProduct],
+) -> tuple[list[RedeemedOrder], int, str | None]:
+	"""Redeem affordable points->wallet store products in best-value order."""
+	redeemed: list[RedeemedOrder] = []
+	remaining_points = point_balance
+	orders_placed = 0
+	redeem_error: str | None = None
+
+	for product in eligible_products:
+		if orders_placed >= MAX_STORE_ORDERS_PER_RUN:
+			break
+		if remaining_points < product.price_points:
+			continue
+
+		affordable_qty = remaining_points // product.price_points
+		if product.remaining_limit is not None:
+			affordable_qty = min(affordable_qty, product.remaining_limit)
+		qty = min(affordable_qty, MAX_ORDER_QUANTITY)
+		if qty <= 0:
+			continue
+
+		# Preview first to validate live price, balance, and inventory.
+		preview_data: dict[str, Any] | None = None
+		while qty >= 1:
+			preview_resp = await client.get(
+				f'/api/store/products/{product.product_id}/preview',
+				params={'quantity': str(qty)},
+				headers=_user_headers(domain, api_user, api_user_key=api_user_key, referer_path='/store'),
+			)
+			preview_payload = _parse_json(preview_resp, f'store preview #{product.product_id}')
+			if (
+				preview_resp.status_code == 200
+				and preview_payload.get('success') is True
+				and isinstance(preview_payload.get('data'), dict)
+			):
+				preview_data = preview_payload['data']
+				break
+			code = str(preview_payload.get('code') or '')
+			if code in ('store_inventory_insufficient', 'store_purchase_limit') and qty > 1:
+				qty = 1
+				continue
+			if code in ('store_sold_out', 'store_product_unavailable', 'points_balance_insufficient'):
+				print(f'[INFO] {account_name}: Store product {product.name} skipped during preview ({code})')
+				preview_data = None
+				break
+			redeem_error = f'商城预览失败（{product.name}: {code or preview_resp.status_code}）'
+			return redeemed, remaining_points, redeem_error
+
+		if preview_data is None:
+			continue
+
+		raw_live_product = preview_data.get('product')
+		live_product: dict[str, Any] = raw_live_product if isinstance(raw_live_product, dict) else {}
+		live_price = _parse_positive_int(live_product.get('price_amount')) or product.price_points
+		total_price = _parse_positive_int(preview_data.get('total_price')) or (live_price * qty)
+		live_balance = _parse_nonneg_int(preview_data.get('available_balance'))
+		if live_balance is not None:
+			remaining_points = live_balance
+		if remaining_points < total_price:
+			continue
+		live_reward_quota = _parse_positive_int(preview_data.get('reward_total_amount')) or (product.reward_quota * qty)
+
+		max_rate = _max_points_per_usd()
+		live_unit_usd = (live_reward_quota / qty) / QUOTA_PER_USD
+		if max_rate is not None and (live_price / live_unit_usd) > max_rate:
+			print(f'[INFO] {account_name}: Live price for {product.name} exceeded max points/USD; skipping')
+			continue
+
+		order_headers = _user_headers(
+			domain,
+			api_user,
+			api_user_key=api_user_key,
+			referer_path='/store',
+			is_post=True,
+			idempotency_key=str(uuid.uuid4()),
+		)
+		order_body = {
+			'product_id': product.product_id,
+			'quantity': str(qty),
+			'expected_unit_price': str(live_price),
+		}
+		order_resp = await client.post('/api/store/orders', headers=order_headers, json=order_body)
+		order_payload = _parse_json(order_resp, f'store order #{product.product_id}')
+		if order_resp.status_code == 200 and order_payload.get('success') is True:
+			raw_order_data = order_payload.get('data')
+			order_data: dict[str, Any] = raw_order_data if isinstance(raw_order_data, dict) else {}
+			fulfilled_quota = _parse_positive_int(order_data.get('reward_total_amount')) or live_reward_quota
+			spent_points = _parse_positive_int(order_data.get('total_price')) or total_price
+			reward_usd = round(fulfilled_quota / QUOTA_PER_USD, 4)
+			redeemed.append(
+				RedeemedOrder(
+					product_id=product.product_id,
+					name=product.name,
+					quantity=qty,
+					points_spent=spent_points,
+					reward_usd=reward_usd,
+				)
+			)
+			orders_placed += 1
+			remaining_points = await _fetch_point_balance(
+				client, domain, api_user, api_user_key, max(0, remaining_points - spent_points)
+			)
+			print(
+				f'[SUCCESS] {account_name}: Redeemed {qty}x {product.name} '
+				f'(-{spent_points} pts, +${reward_usd:.2f}), remaining {remaining_points} pts'
+			)
+			continue
+
+		err_code = str(order_payload.get('code') or '')
+		if err_code in ('store_sold_out', 'price_changed', 'store_product_unavailable'):
+			print(f'[WARN] {account_name}: Store order for {product.name} rejected ({err_code}); not retrying')
+			continue
+		redeem_error = f'积分兑换失败（{product.name}: {err_code or order_resp.status_code}）'
+		break
+
+	return redeemed, remaining_points, redeem_error
+
+
+async def _monitor_activities(
+	client: httpx.AsyncClient,
+	*,
+	account_name: str,
+	domain: str,
+	api_user: str,
+	api_user_key: str,
+	session_valid: bool,
+) -> tuple[list[str], list[str]]:
+	"""Monitor active red packets and free lotteries.
+
+	Returns ``(urgent_alerts, info_notes)``.
+	"""
+	urgent_alerts: list[str] = []
+	info_notes: list[str] = []
+	headers = _user_headers(domain, api_user, api_user_key=api_user_key)
+
+	# 1. Red packets
+	try:
+		rp_resp = await client.get('/api/activities/red-packets/active', headers=headers)
+		rp_data = _require_ok_data(rp_resp, 'red packets')
+		server_time = _parse_nonneg_int(rp_data.get('server_time')) or int(time.time())
+		raw_campaigns = rp_data.get('campaigns')
+		campaigns: list[Any] = raw_campaigns if isinstance(raw_campaigns, list) else []
+		for campaign in campaigns:
+			if not isinstance(campaign, dict):
+				continue
+			raw_rounds = campaign.get('rounds')
+			rounds: list[Any] = raw_rounds if isinstance(raw_rounds, list) else []
+			for rd in rounds:
+				if not isinstance(rd, dict):
+					continue
+				title = str(rd.get('title') or campaign.get('title') or '红包').strip()
+				status = str(rd.get('status') or '').strip().lower()
+				remaining = _parse_nonneg_int(rd.get('remaining_count')) or 0
+				total = _parse_nonneg_int(rd.get('total_count')) or 0
+				my_claim = rd.get('my_claim')
+				if status == 'open' and remaining > 0 and my_claim is None:
+					max_fen = _parse_nonneg_int(rd.get('max_amount_fen')) or 0
+					max_text = f'，最高 ¥{max_fen / 100:.0f}' if max_fen > 0 else ''
+					if session_valid:
+						urgent_alerts.append(
+							f'🧧 新年红包「{title}」开放中（剩 {remaining}/{total}{max_text}），请手动领取：{domain}/red-packet'
+						)
+					else:
+						info_notes.append(
+							f'🧧 红包「{title}」开放中（剩 {remaining}/{total}，Session 失效未核实领取状态）'
+						)
+				elif status == 'upcoming':
+					open_at = _parse_nonneg_int(rd.get('open_at')) or 0
+					if 0 < open_at - server_time <= UPCOMING_RED_PACKET_WINDOW_SECONDS:
+						info_notes.append(f'🧧 红包「{title}」将于 {_format_local_time(open_at)} 开放')
+	except (httpx.HTTPError, NianhuaCloudError) as exc:
+		print(f'[WARN] {account_name}: Red-packet monitor unavailable: {exc}')
+
+	# 2. Free active lottery campaigns (never spend points on paid lottery)
+	try:
+		lot_resp = await client.get(
+			'/api/lottery/campaigns',
+			params={'page': '1', 'page_size': '20'},
+			headers=headers,
+		)
+		lot_data = _require_ok_data(lot_resp, 'lottery campaigns')
+		raw_items = lot_data.get('items')
+		items: list[Any] = raw_items if isinstance(raw_items, list) else []
+		for item in items:
+			if not isinstance(item, dict):
+				continue
+			if str(item.get('effective_status') or '').strip().lower() != 'active':
+				continue
+			raw_campaign = item.get('campaign')
+			lottery_campaign: dict[str, Any] = raw_campaign if isinstance(raw_campaign, dict) else {}
+			entry_asset = str(lottery_campaign.get('entry_asset') or '').strip().lower()
+			entry_cost = _parse_nonneg_int(lottery_campaign.get('entry_cost'))
+			if entry_asset != 'free' and entry_cost != 0:
+				continue
+			per_user_limit = _parse_nonneg_int(lottery_campaign.get('per_user_draw_limit')) or 0
+			user_draws = _parse_nonneg_int(item.get('user_draw_count')) or 0
+			if per_user_limit > 0 and user_draws >= per_user_limit:
+				continue
+			total_limit = _parse_nonneg_int(lottery_campaign.get('total_draw_limit')) or 0
+			draw_count = _parse_nonneg_int(lottery_campaign.get('draw_count')) or 0
+			if total_limit > 0 and draw_count >= total_limit:
+				continue
+			name = str(lottery_campaign.get('name') or '免费抽奖').strip()
+			restriction = str(item.get('entry_restriction') or '').strip()
+			suffix = '（需充值用户）' if restriction == 'paid_customer_required' else ''
+			urgent_alerts.append(f'🎰 免费抽奖「{name}」开放中{suffix}：{domain}/lottery')
+	except (httpx.HTTPError, NianhuaCloudError) as exc:
+		print(f'[WARN] {account_name}: Lottery monitor unavailable: {exc}')
+
+	return urgent_alerts, info_notes
+
+
+async def run_nianhuacloud_check_in(
+	account: AccountConfig,
+	account_name: str,
+	provider_config: ProviderConfig,
+) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
+	"""Run NianhuaCloud daily monitor (Option A) and points auto-redeem (Option B).
+
+	Never solves or bypasses Cloudflare Turnstile or anti-bot challenges: when
+	Turnstile is enabled and today's check-in is not yet completed, the run reports
+	an explicit reminder instead of submitting a challenge-gated request.
+	"""
+	domain = provider_config.domain.rstrip('/')
+	api_user_key = provider_config.api_user_key or 'X-Nianhua-User'
+	cookies = _parse_cookies(account.cookies)
+	session_cookie = (cookies.get('session') or '').strip() or None
+	access_token = (account.access_token or '').strip() or None
+	api_user = str(account.api_user or '').strip()
+
+	mask_tokens(session_cookie, access_token)
+
+	if api_user and not re.fullmatch(r'[1-9][0-9]*', api_user):
+		return False, None, _attach_error(None, 'NianhuaCloud account ID is invalid')
+	if not session_cookie and not (access_token and api_user):
+		return (
+			False,
+			None,
+			_attach_error(
+				None, 'NianhuaCloud requires a session cookie (or access_token + api_user for read-only monitor)'
+			),
+		)
+
+	before: dict[str, Any] | None = None
+	after: dict[str, Any] | None = None
+	session_valid = False
+	session_expired = False
+
+	try:
+		async with httpx.AsyncClient(
+			base_url=domain,
+			headers={'Accept': 'application/json', 'User-Agent': USER_AGENT},
+			trust_env=False,
+			follow_redirects=False,
+			timeout=30.0,
+		) as client:
+			# 1. Authenticate session cookie via GET /api/user/self (MUST omit X-Nianhua-User).
+			if session_cookie:
+				client.cookies.set('session', session_cookie)
+				self_resp = await client.get(
+					provider_config.user_info_path,
+					headers={'Accept': 'application/json', 'User-Agent': USER_AGENT, 'Referer': f'{domain}/activities'},
+				)
+				if self_resp.status_code == 200:
+					profile = _require_ok_data(self_resp, 'profile')
+					profile_id = profile.get('id')
+					if type(profile_id) is not int or profile_id <= 0:
+						raise NianhuaCloudError('NianhuaCloud profile returned an invalid user ID')
+					if api_user and str(profile_id) != api_user:
+						raise NianhuaCloudError('NianhuaCloud session user does not match configured api_user')
+					api_user = str(profile_id)
+					quota, used = _parse_quota_pair(profile)
+					before = {'success': True, 'quota': quota, 'used_quota': used}
+					session_valid = True
+					print(f'[INFO] {account_name}: Session authenticated (uid={api_user}, balance=${quota:.2f})')
+				elif self_resp.status_code in (401, 403):
+					session_expired = True
+					client.cookies.clear()
+					print(f'[WARN] {account_name}: Session cookie expired (HTTP {self_resp.status_code})')
+					if access_token and api_user:
+						client.headers['Authorization'] = f'Bearer {access_token}'
+						print(f'[INFO] {account_name}: Falling back to read-only access_token for monitoring')
+					else:
+						return (
+							False,
+							None,
+							_attach_error(None, 'Session Cookie 已过期，请在浏览器重新登录后更新'),
+						)
+				else:
+					raise NianhuaCloudError(f'NianhuaCloud profile check failed (HTTP {self_resp.status_code})')
+			else:
+				assert access_token is not None
+				client.headers['Authorization'] = f'Bearer {access_token}'
+
+			# 2. Read public site status for Turnstile flag.
+			status_resp = await client.get('/api/status')
+			site_status = _require_ok_data(status_resp, 'site status')
+			turnstile_required = site_status.get('turnstile_check') is not False
+
+			# 3. Read daily check-in status and points balance.
+			month = _current_month()
+			checkin_headers = _user_headers(domain, api_user, api_user_key=api_user_key)
+			checkin_resp = await client.get(
+				provider_config.check_in_status_path or '/api/user/checkin',
+				params={'month': month},
+				headers=checkin_headers,
+			)
+			checkin_data = _require_ok_data(checkin_resp, 'check-in status')
+			raw_stats = checkin_data.get('stats')
+			stats: dict[str, Any] = raw_stats if isinstance(raw_stats, dict) else {}
+			checked_in_today = stats.get('checked_in_today') is True
+			point_balance = _parse_nonneg_int(stats.get('point_balance'))
+			if point_balance is None:
+				point_balance = await _fetch_point_balance(client, domain, api_user, api_user_key, 0)
+			checkin_submitted = False
+
+			if checked_in_today:
+				print(f'[SUCCESS] {account_name}: Today check-in confirmed (points={point_balance})')
+			elif not turnstile_required and session_valid and checkin_data.get('enabled') is True:
+				policy_revision = str(checkin_data.get('policy_revision') or '').strip()
+				if policy_revision and policy_revision != '0':
+					checkin_submitted = True
+					post_headers = _user_headers(
+						domain,
+						api_user,
+						api_user_key=api_user_key,
+						referer_path='/activities',
+						is_post=True,
+						idempotency_key=f'checkin-{uuid.uuid4()}',
+					)
+					await client.post(
+						provider_config.sign_in_path or '/api/user/checkin',
+						headers=post_headers,
+						json={'action': 'daily', 'target_date': '', 'policy_revision': policy_revision},
+					)
+					confirm_resp = await client.get(
+						provider_config.check_in_status_path or '/api/user/checkin',
+						params={'month': month},
+						headers=checkin_headers,
+					)
+					confirm_data = _require_ok_data(confirm_resp, 'check-in confirm')
+					raw_confirm_stats = confirm_data.get('stats')
+					confirm_stats: dict[str, Any] = raw_confirm_stats if isinstance(raw_confirm_stats, dict) else {}
+					checked_in_today = confirm_stats.get('checked_in_today') is True
+					updated_pts = _parse_nonneg_int(confirm_stats.get('point_balance'))
+					if updated_pts is not None:
+						point_balance = updated_pts
+					if checked_in_today:
+						print(
+							f'[SUCCESS] {account_name}: Daily check-in submitted and confirmed (points={point_balance})'
+						)
+			else:
+				print(
+					f'[INFO] {account_name}: Not checked in today; Turnstile is active '
+					f'(turnstile_check={turnstile_required}); skipping automated submission'
+				)
+
+			# 4. Option B: Check store products and auto-redeem points -> API wallet quota.
+			store_resp = await client.get(
+				'/api/store/products',
+				params={'page': '1', 'page_size': '50'},
+				headers=_user_headers(domain, api_user, api_user_key=api_user_key, referer_path='/store'),
+			)
+			store_data = _require_ok_data(store_resp, 'store products')
+			now_ts = int(time.time())
+			eligible_products = _parse_eligible_wallet_products(
+				store_data.get('products'),
+				now_ts=now_ts,
+				max_points_per_usd=_max_points_per_usd(),
+			)
+
+			redeemed_orders: list[RedeemedOrder] = []
+			redeem_error: str | None = None
+			if session_valid and eligible_products:
+				redeemed_orders, point_balance, redeem_error = await _auto_redeem_store_products(
+					client,
+					account_name=account_name,
+					domain=domain,
+					api_user=api_user,
+					api_user_key=api_user_key,
+					point_balance=point_balance,
+					eligible_products=eligible_products,
+				)
+			elif not session_valid and eligible_products:
+				affordable = [p for p in eligible_products if point_balance >= p.price_points]
+				if affordable:
+					best = affordable[0]
+					redeem_error = (
+						f'积分 {point_balance} 已够兑换「{best.name}」({best.price_points} 积分)，'
+						'但需有效 Session Cookie 才能自动下单'
+					)
+
+			# 5. Option A: Monitor red packets and free active lotteries.
+			urgent_alerts, info_notes = await _monitor_activities(
+				client,
+				account_name=account_name,
+				domain=domain,
+				api_user=api_user,
+				api_user_key=api_user_key,
+				session_valid=session_valid,
+			)
+
+			# 6. Build concise status summary notes and re-read final balance.
+			note_parts: list[str] = []
+			if redeemed_orders:
+				redeem_text = '、'.join(
+					f'{order.quantity}×{order.name}(-{order.points_spent}分)' for order in redeemed_orders
+				)
+				note_parts.append(f'已兑换 {redeem_text}')
+
+			cheapest = min(eligible_products, key=lambda p: p.price_points) if eligible_products else None
+			if cheapest is not None and point_balance < cheapest.price_points:
+				gap = cheapest.price_points - point_balance
+				note_parts.append(f'积分 {point_balance}（距 {cheapest.name} 差 {gap} 分）')
+			else:
+				note_parts.append(f'积分 {point_balance}')
+			note_parts.extend(info_notes)
+			extra_note = '｜'.join(note_parts)
+
+			if session_valid:
+				final_resp = await client.get(
+					provider_config.user_info_path,
+					headers={'Accept': 'application/json', 'User-Agent': USER_AGENT, 'Referer': f'{domain}/activities'},
+				)
+				final_profile = _require_ok_data(final_resp, 'final profile')
+				if str(final_profile.get('id')) != api_user:
+					raise NianhuaCloudError('NianhuaCloud final profile does not match authenticated user')
+				final_quota, final_used = _parse_quota_pair(final_profile)
+				after = {
+					'success': True,
+					'quota': final_quota,
+					'used_quota': final_used,
+					'checked_in_today': checked_in_today,
+					'check_in_submitted': checkin_submitted,
+					'extra_note': extra_note,
+					'nianhuacloud': {
+						'points_balance': point_balance,
+						'checked_in_today': checked_in_today,
+						'redeemed_orders': [order.__dict__ for order in redeemed_orders],
+						'urgent_alerts': urgent_alerts,
+					},
+				}
+
+			issues: list[str] = []
+			if session_expired:
+				issues.append('Session Cookie 已过期，请更新 Cookie')
+			if not checked_in_today:
+				if turnstile_required:
+					issues.append(f'今日未签到（需手动过 Turnstile：{domain}/activities）')
+				elif not session_valid:
+					issues.append(f'今日未签到（仅只读模式，需配置有效 Session Cookie：{domain}/activities）')
+				else:
+					issues.append('今日签到未确认')
+			if redeem_error:
+				issues.append(redeem_error)
+			issues.extend(urgent_alerts)
+
+			summary_log = {
+				'checked_in_today': checked_in_today,
+				'points_balance': point_balance,
+				'redeemed_count': len(redeemed_orders),
+				'urgent_alerts': urgent_alerts,
+				'session_valid': session_valid,
+			}
+			print(f'[INFO] {account_name}: NianhuaCloud summary {json.dumps(summary_log, ensure_ascii=False)}')
+
+			if issues:
+				error_msg = '｜'.join([*issues, extra_note]) if extra_note else '｜'.join(issues)
+				return False, before, _attach_error(after, error_msg)
+
+			return True, before, after
+
+	except (httpx.HTTPError, httpx.InvalidURL, NianhuaCloudError) as exc:
+		error = str(exc) if isinstance(exc, NianhuaCloudError) else f'NianhuaCloud HTTP error: {type(exc).__name__}'
+		print(f'[FAILED] {account_name}: {error}')
+		return False, before, _attach_error(after, error)

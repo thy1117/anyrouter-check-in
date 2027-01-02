@@ -326,6 +326,28 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 
 单独验证兑换时，在 Actions 的手动运行选项中勾选 `sidrune_exchange_only`。该入口只加载上述两个账号，不执行任何签到、抽奖或其他站点任务；记录每个账号兑换前后的钱包余额，必要时安全刷新并保存加密令牌状态。
 
+### NianhuaCloud 活动监控与积分自动兑换
+
+内置 `nianhuacloud` Provider 对接新版年华 API（`https://api.nianhua.cloud/activities`），保存在 `production` Environment Secret `EXTRA_ACCOUNTS_168`（`NianhuaCloud-thy1117`）：
+
+```json
+[
+  {
+    "name": "NianhuaCloud-thy1117",
+    "provider": "nianhuacloud",
+    "api_user": "11073",
+    "cookies": {
+      "session": "浏览器登录后的 session cookie"
+    },
+    "access_token": "可选：系统访问令牌（Session 过期时回退只读监控）"
+  }
+]
+```
+
+每次执行时：
+- **状态与活动监控**：读取 `/api/user/self`（余额）、`/api/user/checkin`（今日签到与积分余额）、`/api/activities/red-packets/active`（开放中/24 小时内即将开放的新年红包）及 `/api/lottery/campaigns`（仅提醒免费活动，不消耗积分抽奖）。站点开启 Cloudflare Turnstile 时不绕过人机验证，未签到时在通知中提醒前往 `https://api.nianhua.cloud/activities` 手动签到；若站点未来关闭 Turnstile 则自动提交一次签到。
+- **奖励商城积分自动兑换 API 额度**：读取 `/api/store/products`，按「每 1 美元所需积分最少」排序（优先高性价比限时特价，如 47 积分换 `$0.50`，其次常规 120 积分换 `$1.00`），通过 `/api/store/products/{id}/preview` 校验实时价格与库存后调用 `POST /api/store/orders` 自动兑换（可选环境变量 `NIANHUACLOUD_MAX_POINTS_PER_USD` 限制最高兑换单价）。
+
 ### Aotera
 
 Aotera（`https://aotera.cc`）使用新版 NewAPI，签到接口 `POST /api/user/checkin` 带 Cloudflare Turnstile 校验。凭据使用**个人访问令牌（access_token）**加**用户 ID（api_user）**。
@@ -547,7 +569,7 @@ MotoMoto（<https://motomoto.lol/console/personal>）使用 NewAPI，签到接�
 
 ## 自定义 Provider 配置（可选）
 
-默认情况下，`anyrouter`、`agentrouter`、`futureppo`、`twinkle`、`42w`、`kapibala`、`nianhua`、`sheapi`、`aiaiai`、`guyscode`、`livelove`、`xiaobai`、`gorouter`、`qingjiu`、`justwoker`、`tabitoken`、`windhub`、`laomo`、`nhh123`、`superapi`、`gemai`、`motomoto`、`ruachat` 已内置配置，无需额外设置。如果你需要使用其他服务商，可以通过环境变量 `PROVIDERS` 配置：
+默认情况下，`anyrouter`、`agentrouter`、`futureppo`、`twinkle`、`42w`、`kapibala`、`nianhua`、`nianhuacloud`、`sheapi`、`aiaiai`、`guyscode`、`livelove`、`xiaobai`、`gorouter`、`qingjiu`、`justwoker`、`tabitoken`、`windhub`、`laomo`、`nhh123`、`superapi`、`gemai`、`motomoto`、`ruachat` 已内置配置，无需额外设置。如果你需要使用其他服务商，可以通过环境变量 `PROVIDERS` 配置：
 
 ### 基础配置（仅域名）
 

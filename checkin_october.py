@@ -279,6 +279,9 @@ async def main() -> None:
 							'balance_change': after_quota - before_quota,
 							'success': success,
 						}
+						extra_note = user_info_after.get('extra_note')
+						if isinstance(extra_note, str) and extra_note.strip():
+							account_check_in_details[account_key]['extra_note'] = extra_note.strip()
 
 			except Exception as e:
 				print(f'[FAILED] {account_name} processing exception: {e}')

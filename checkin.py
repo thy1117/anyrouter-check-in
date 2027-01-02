@@ -51,6 +51,7 @@ from utils.config import AccountConfig, AppConfig, load_accounts_config
 from utils.daily_success import DailyStateError, create_daily_success_state
 from utils.debug import debug_print, is_debug_enabled
 from utils.free_proxy import FreeProxyRotator, load_free_proxy_config
+from utils.nianhuacloud import run_nianhuacloud_check_in
 from utils.notification_layout import group_account_report
 from utils.notify import notify
 from utils.proxy import (
@@ -2349,6 +2350,9 @@ def format_check_in_notification(detail: dict) -> str:
 		parts.append(f'+${balance_change:.2f}')
 	if usage > 0:
 		parts.append(f'消耗 ${usage:.2f}')
+	extra_note = detail.get('extra_note')
+	if isinstance(extra_note, str) and extra_note.strip():
+		parts.append(extra_note.strip())
 
 	return '｜'.join(parts)
 
@@ -3898,6 +3902,8 @@ async def _run_account_checkin(account: AccountConfig, account_name: str, provid
 		return await run_91token_check_in(account, provider_config)
 	if account.provider == 'ruachat':
 		return await run_ruachat_check_in(account)
+	if account.provider == 'nianhuacloud':
+		return await run_nianhuacloud_check_in(account, account_name, provider_config)
 
 	if provider_config.name == 'anyrouter':
 		if not account.access_token or not account.api_user:
@@ -4384,6 +4390,9 @@ async def main():
 						'balance_change': balance_change,
 						'success': success,
 					}
+					extra_note = user_info_after.get('extra_note')
+					if isinstance(extra_note, str) and extra_note.strip():
+						account_check_in_details[account_key]['extra_note'] = extra_note.strip()
 
 			if should_notify_this_account:
 				account_name = account.get_display_name(i)
