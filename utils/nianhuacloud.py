@@ -375,11 +375,13 @@ async def _auto_redeem_store_products(
 		}
 		order_resp = await client.post('/api/store/orders', headers=order_headers, json=order_body)
 		order_payload = _parse_json(order_resp, f'store order #{product.product_id}')
-		if order_resp.status_code == 200 and order_payload.get('success') is True:
+		if order_resp.status_code in (200, 201) and order_payload.get('success') is True:
 			raw_order_data = order_payload.get('data')
 			order_data: dict[str, Any] = raw_order_data if isinstance(raw_order_data, dict) else {}
-			fulfilled_quota = _parse_positive_int(order_data.get('reward_total_amount')) or live_reward_quota
-			spent_points = _parse_positive_int(order_data.get('total_price')) or total_price
+			raw_nested_order = order_data.get('order')
+			order_obj: dict[str, Any] = raw_nested_order if isinstance(raw_nested_order, dict) else order_data
+			fulfilled_quota = _parse_positive_int(order_obj.get('reward_total_amount')) or live_reward_quota
+			spent_points = _parse_positive_int(order_obj.get('total_price')) or total_price
 			reward_usd = round(fulfilled_quota / QUOTA_PER_USD, 4)
 			redeemed.append(
 				RedeemedOrder(

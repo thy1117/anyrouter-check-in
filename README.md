@@ -328,7 +328,7 @@ ChatflowsAI（`https://ai.chatflowsai.com/custom/daily-checkin`）使用独立�
 
 ### NianhuaCloud 活动监控与积分自动兑换
 
-内置 `nianhuacloud` Provider 对接新版年华 API（`https://api.nianhua.cloud/activities`），保存在 `production` Environment Secret `EXTRA_ACCOUNTS_168`（`NianhuaCloud-thy1117`）：
+内置 `nianhuacloud` Provider 对接新版年华 API（`https://api.nianhua.cloud/activities`），保存在 `production` Environment Secret `EXTRA_ACCOUNTS_168`（`NianhuaCloud-thy1117`）与 `EXTRA_ACCOUNTS_169`（`NianhuaCloud-thy1118`）：
 
 ```json
 [

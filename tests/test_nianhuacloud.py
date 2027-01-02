@@ -76,6 +76,7 @@ def test_nianhuacloud_provider_and_workflow_slot_configured():
 	assert provider.api_user_key == 'X-Nianhua-User'
 	assert provider.use_proxy is False
 	assert 'EXTRA_ACCOUNTS_168: ${{ secrets.EXTRA_ACCOUNTS_168 }}' in WORKFLOW.read_text(encoding='utf-8')
+	assert 'EXTRA_ACCOUNTS_169: ${{ secrets.EXTRA_ACCOUNTS_169 }}' in WORKFLOW.read_text(encoding='utf-8')
 
 
 async def test_october_rollback_dispatches_nianhuacloud_to_current_engine(monkeypatch):
@@ -243,7 +244,7 @@ async def test_auto_redeems_best_value_flash_product_before_daily(monkeypatch):
 			state['points'] -= 94
 			state['quota'] += 500000
 			return httpx.Response(
-				200,
+				201,
 				json={
 					'success': True,
 					'data': {'total_price': '94', 'reward_total_amount': '500000', 'replayed': False},
